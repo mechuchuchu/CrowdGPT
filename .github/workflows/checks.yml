@@ -35,6 +35,9 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
+      - name: Check bundled client codecs
+        run: python tools/build_client.py --check
+
       - name: Python files compile
         if: runner.os == 'Linux'
         run: git ls-files '*.py' | xargs python -m py_compile

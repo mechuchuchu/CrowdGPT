@@ -999,8 +999,6 @@ DELTA_CODEC = (os.environ.get("CROWDGPT_DELTA_CODEC", "off") or "off").strip().l
 _SERVER_CODEC = {"codec": None, "frac": None, "engram_codec": None}
 CODEC_CAPABILITY = "sparse"          # advertised as X-Client-Delta-Codec
 ENGRAM_CODEC_CAPABILITY = "q4"       # advertised as X-Client-Engram-Codec
-ENGRAM_Q4_BLOCK = 128                # per-block symmetric 4-bit quantization group size
-ENGRAM_Q4_LEVELS = 7                 # signed levels in [-7, +7], stored as nibble (q + 8)
 # Which sparse container to write. "sk2" is the SparseLoCo configuration (chunk-wise top-k
 # plus 2-bit values, ~2.25 B/entry); "sk1" is the older global top-k at bf16 (6 B/entry).
 # The coordinator picks the decoder from the block magic, so the two sides need no agreement
@@ -6781,6 +6779,11 @@ def _write_base_delta_bf16(gz, model, iw_bf16, piece=16 * 1024 * 1024):
         flat = cur = d = None; p.data = torch.empty(0, dtype=p.dtype, device=p.device); o += s
     if o != iw_bf16.numel(): raise RuntimeError(f"delta size mismatch: {o} vs {iw_bf16.numel()}")
 
+# BEGIN GENERATED crowdgpt_client/codecs/engram.py
+ENGRAM_Q4_BLOCK = 128                # per-block symmetric 4-bit quantization group size
+ENGRAM_Q4_LEVELS = 7                 # signed levels in [-7, +7], stored as nibble (q + 8)
+
+
 def _select_rows_by_mass(masses, max_frac=0.10, mass_frac=0.995):
     """Tensor-free core of the engram row selection.
 
@@ -6874,7 +6877,7 @@ def _engram_q4_encode_rows(rows_f32, chunk=4096):
         out[start:end, :scale_len] = scale_bytes
         out[start:end, scale_len:] = packed
     return out
-
+# END GENERATED crowdgpt_client/codecs/engram.py
 
 def _engram_sparse_delta(table, iew_bf16, frac=None, chunk=32768, codec="bf16"):
     """Upload the rows that actually moved, not a fixed slice of the table.
@@ -6936,6 +6939,7 @@ def _engram_sparse_delta(table, iew_bf16, frac=None, chunk=32768, codec="bf16"):
     sv = (table[ai] - ref[ai].float()).to(torch.bfloat16).view(torch.int16).detach().cpu().numpy().view(np.uint16)
     return idx_np, sv
 
+# BEGIN GENERATED crowdgpt_client/codecs/ngd1.py
 def _ngd1_frame(n, scales_f16, packed_bits):
     """One NGD1 frame: magic, (count, block) header, fp16 block scales, sign bits, zlib.
 
@@ -6960,6 +6964,7 @@ def _ngd1_compress(values):
     bits = (matrix >= 0).astype(np.uint8)
     packed = np.packbits(bits.reshape(-1), bitorder="little").tobytes()
     return _ngd1_frame(n, scales.tobytes(), packed)
+# END GENERATED crowdgpt_client/codecs/ngd1.py
 
 def _write_delta_file_ngd1(path, header_bytes, model, iw_bf16, piece=4_000_000):
     """Framed 1-bit container (NGD2). Only used when no engram tail is present."""

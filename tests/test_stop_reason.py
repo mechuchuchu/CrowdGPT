@@ -38,6 +38,9 @@ class StopReason(unittest.TestCase):
     def _pause_by_monitor(self):
         monitor = self.api._activity_monitor = client.UserActivityMonitor(self.api.stop_event, self.events)
         monitor.interval_s = 0.01
+        # Isolate the RAM reason from unrelated host load during this test.
+        monitor.cpu_busy_pct = 100.0
+        monitor.vram_other_gb = float("inf")
         self.addCleanup(monitor.stop)
         with mock.patch.object(client, "_available_training_ram", return_value=int(1.7 * 1024**3)):
             monitor.start()

@@ -3,6 +3,9 @@
 
 
 # System architecture
+
+See [Client code structure](CODE_STRUCTURE.md) for module ownership and build instructions.
+
 The CrowdGPT framework is Split into two parts:
 
 - The server

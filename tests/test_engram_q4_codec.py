@@ -161,6 +161,16 @@ class EngramQ4EncodingTests(unittest.TestCase):
         if self.client is None:
             self.skipTest("torch is not installed")
 
+    def test_module_and_bundle_wire_fixture(self):
+        import torch
+        from crowdgpt_client.codecs import engram, ngd1
+
+        rows = torch.tensor([[-7., 0., 7.]])
+        for codec in (engram, self.client):
+            self.assertEqual(codec._engram_q4_encode_rows(rows).tobytes(), bytes.fromhex("003c 81 8f"))
+        values = np.arange(1025, dtype=np.float32) - 512
+        self.assertEqual(ngd1._ngd1_compress(values), self.client._ngd1_compress(values))
+
     def test_row_bytes_and_odd_dims(self):
         import torch
 
