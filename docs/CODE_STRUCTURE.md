@@ -10,6 +10,9 @@ the files an existing installation receives.
 | --- | --- | --- |
 | CLI, desktop and terminal | `client.py` | `parse_args`, `Api`, `run_gui`, `TerminalDashboard` and `_run_headless` manage user interaction. |
 | Browser UI | `crowd_web.py`, `client.html` | Web routes and the page used by the client. |
+| Hardware probe | [probe.py](../crowdgpt_client/hardware/probe.py) | Discover backends, GPU properties and optional optimizer support in a child process. |
+| Device selection | [devices.py](../crowdgpt_client/hardware/devices.py) | Parse GPU lists, derive per-device worker IDs and check ROCm architecture support. |
+| Task settings | [task_meta.py](../crowdgpt_client/task_meta.py) | Validate cohort learning rate and warmup, interpret cross-check fields and update the caller’s codec preferences. |
 | Training | `client.py` | `run_single_round_wrapper` coordinates task download, model setup, training, delta creation and handoff. |
 | Engram rows | [engram.py](../crowdgpt_client/codecs/engram.py) | Select rows by update mass and pack Q4 values. |
 | Sign compression | [ngd1.py](../crowdgpt_client/codecs/ngd1.py) | Encode 1,024-value blocks and build individual compressed NGD1 frames. |
@@ -17,16 +20,31 @@ the files an existing installation receives.
 | Transport | `client.py` | `_submit_delta_background` hands the file to the uploader. Shutdown and update paths wait for it. |
 | Installation and release | `installer.py`, `tools/sign_release.py` | Install the application and sign release hashes. |
 
+## Startup and task flow
+
+1. The parent checks the probe cache and runs the bundled probe with
+   `python -c` when necessary. The child applies the requested environment
+   before importing PyTorch. It emits a JSON result prefixed by `@@HW@@`.
+   The parent owns timeouts, retries, cache writes and UI notifications.
+2. The device helpers accept explicit inputs. The client owns device binding
+   and persists the user's selection.
+3. The round runner calls `_parse_task_meta`. This adapter passes the sequence
+   length and the shared codec preferences to `parse_task_meta`. Its ten return
+   fields remain in the original order. A task can request a codec even when
+   cohort training is disabled. A later legacy task clears those preferences.
+
 ## Source and distribution
 
 Existing updaters replace `client.py`, `client.html` and `crowd_sparse.py`.
 They cannot be relied on to install a new package before starting the updated
-client. The development package therefore contains importable codec modules.
+client. The development package therefore contains importable modules.
 The build copies their function bodies and constants into marked regions of
 `client.py`. The rest of that file is still maintained by hand.
 
-1. Edit the module under `crowdgpt_client/codecs/`. Keep standalone imports
+1. Edit the module under `crowdgpt_client/`. Keep standalone imports
    above the inline marker. The bundle uses the imports already in `client.py`.
+   The probe is a standalone script. The build embeds its entire source as
+   `_HW_PROBE_SRC`, including its imports and main guard.
 2. Run `python tools/build_client.py` at the repository root. Review and commit
    both the module and the updated regions. Regeneration replaces manual edits
    inside those regions.
@@ -48,6 +66,7 @@ zero. The row `[-7, 0, 7]` produces `00 3c 81 8f` in both repositories.
 Run these tests with NumPy and PyTorch installed to exercise numeric paths.
 
 ```sh
+python -m pytest -o addopts=-s tests/test_client_modules.py tests/test_rocm_arch.py tests/test_target_lr.py tests/test_target_warmup.py
 python -m pytest -o addopts=-s tests/test_client_build.py tests/test_engram_q4_codec.py tests/test_ng_engram_mass.py tests/test_ng_codec.py
 python -m pytest -o addopts=-s tests/test_client_contract.py tests/test_client_delta_layout.py tests/test_upload_lifecycle.py tests/test_update_ships_the_codec.py
 ```
@@ -55,5 +74,4 @@ python -m pytest -o addopts=-s tests/test_client_contract.py tests/test_client_d
 ## Remaining boundaries
 
 The round runner still owns backend selection, optimizer setup and cancellation.
-Extract task metadata parsing before moving the runner. Preserve the lifetime of
-checkpoint tensors and uploaded files when splitting those responsibilities.
+Keep checkpoint tensors and uploaded files alive until their consumers finish.

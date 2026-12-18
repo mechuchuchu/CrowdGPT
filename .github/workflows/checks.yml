@@ -35,7 +35,7 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
-      - name: Check bundled client codecs
+      - name: Check bundled client modules
         run: python tools/build_client.py --check
 
       - name: Python files compile
