@@ -32,6 +32,8 @@
 
 CrowdGPT trains a language model on computers lent by volunteers. This repository holds the client: the desktop app, the headless and browser modes, the installers and the Docker images. The coordinator that hands out tasks and merges the results is [CrowdGPT-Server](https://github.com/Vxtzq/CrowdGPT-Server).
 
+> For the v1p7 proposal branch, see the [Linux MuLoCo worker and draft coordinator contract](./docs/MULOCO_WORKER.md).
+
 ## How it works
 
 The client asks the coordinator for a task and joins a pool with another volunteer whose hardware matches. Both download the current weights of [Crowd-v1.6](https://huggingface.co/Vxtzq/Crowd-v1.6) from Hugging Face, train on the same slice of the dataset with the same seed and step count, and upload their weight delta in chunks. The coordinator compares the two deltas, applies them to the global model and publishes the new weights for the next tasks.

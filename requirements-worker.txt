@@ -1,0 +1,5 @@
+# Install a CUDA-enabled PyTorch build appropriate for this GPU before these dependencies.
+torch>=2.11
+torchao==0.18.0
+numpy
+safetensors
