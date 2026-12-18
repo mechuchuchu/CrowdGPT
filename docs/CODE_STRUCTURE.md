@@ -1,5 +1,7 @@
 # Client code structure
 
+See the [refactoring plan and recovery notes](REFACTOR_PLAN.md) for the next phase and verification steps.
+
 The desktop, terminal and web front ends share one round runner. The release
 entry point is `client.py`. This guide distinguishes the files to edit from
 the files an existing installation receives.
