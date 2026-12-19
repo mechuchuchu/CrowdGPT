@@ -74,17 +74,25 @@ still closes the heartbeat and the client loads tensors from completed files.
 
 ## Upload state in client.py
 
-| Name | Writer or owner | Readers |
-| --- | --- | --- |
-| `_upload_lock` | Created once at import | Only `_submit_delta_background` acquires it to publish the ID and start the thread. The slot wait occurs before acquisition. Multiple concurrent producers would need separate coordination. |
-| `_upload_thread` | The submitter replaces the handle on each handoff. A dead handle stays until then. | `_upload_active` checks liveness and `_join_upload` snapshots the handle. |
-| `_upload_timing` | The worker sets the round recorder and clears it in `finally`. | `_upload_delta_file` takes a local reference and records duration, bytes, tokens and acceptance. The worker finishes the captured recorder. |
-| `_inflight_task_id` | The submitter sets it before start. The worker clears a matching ID on exit. | The round runner checks for a repeated task. The worker checks its own ID before clearing. |
-| `_UPLOAD_ABORT` | Created unset at import. No production caller sets or clears it. | The worker passes it as the upload stop event. Chunk, retry, finalize and status loops check it. A blocking direct POST runs to completion or network timeout. |
+Phase 4B step 4 moved the five upload globals into a single
+[UploadSlot](../crowdgpt_client/transport/lifecycle.py) instance, `_upload_slot`.
 
-All indirect thread readers use `_upload_active` from `_wait_for_upload`,
-the round runner, `prune_hf_cache`, `_check_updates_between_rounds`,
-`_idle_update_start`, `Api.update_now`, `_hw_warmup` and `_close_after_upload`.
+- `submit` waits outside the lock, then checks occupancy again under the
+  lock before heartbeat commit and thread startup. Two producers that see
+  an idle slot cannot start overlapping uploads. Waiting leaves heartbeat
+  polling and the previous worker free to run.
+- `uploading(task_id)` checks identity and liveness together for the repeated
+  task guard. `active()` protects cache pruning and update decisions.
+  `join()` snapshots the published worker and waits outside the lock.
+- The worker exposes its recorder to `_upload_delta_file` during the call,
+  clears the recorder and task ID on exit, then finishes timing before
+  the thread terminates. The slot remains occupied through timing completion.
+- A refused handoff or failed thread start removes only the waiting file
+  and finishes its timing with `upload_not_started`. A start failure clears
+  the published handle and task ID so a later submission can proceed.
+- The worker passes its own unset abort event into transport. Training
+  pause and stop leave it untouched. A blocking direct POST can run until
+  the network timeout.
 
 ## Delta ownership and network outcomes
 
@@ -102,7 +110,7 @@ checks, mapping responses to UI results, timing and file deletion.
   when training has stopped. A failed `hb.commit()` discards the new file.
   A later refusal can end training while the committed upload continues.
 - The daemon receives a path, size, metadata and callbacks. The model and
-  optimizer stay with the runner. `_bg_emit` filters overlay and status events
+  optimizer stay with the runner. The worker filters overlay and status events
   and forwards logs and task results. `_upload_delta_file` unlinks the file
   in `finally`. The worker also attempts cleanup on an escaping exception.
   Cache pruning skips stale deltas during an active upload.
@@ -141,10 +149,15 @@ checks, mapping responses to UI results, timing and file deletion.
   exits. A stop cancels the waiting update. Without a stop callback the
   check defers while busy. Idle notices and startup checks skip uploads.
   `Api.update_now` during training approves the next boundary. Its separate
-  idle path waits at most 600 one-second iterations, then can install even
-  if still busy. This limit needs review before declaring Phase 4 complete.
+  idle path waits at most 600 one-second iterations, then checks both upload
+  and training activity again. If busy it logs a deferral and requires a
+  new user request. The check does not reserve the client during installation.
 
 ## Regression coverage
+
+`test_upload_slot.py` synchronizes two producers at an idle slot and covers
+startup and worker failures. `test_update_while_idle.py` simulates an upload
+outlasting the manual wait and training starting during that wait.
 
 Run the [Phase 4 checks](REFACTOR_PLAN.md#4a-freeze-task-and-upload-behavior).
 `test_transport_download.py` runs a writer in a separate process, checks

@@ -1,13 +1,13 @@
 # Refactoring handoff · 2026-12-19
 
-**Resume in CrowdGPT at Phase 4B step 4.** The next change is to extract
-the background upload lifecycle. Blocking network requests are already
-extracted. Server Phase 4 submission validation is still open.
+**Resume in CrowdGPT-Server at Phase 4.** Client Phase 4B is complete.
+The next step is to characterize the direct and chunked submission paths
+before separating validation from the final commit.
 
 ## Check the workspace first
 
-Both repositories use `code_seperate` (spelling intentional). The latest
-local merges preserve the Phase 4B step 3 checkpoint.
+Both repositories use `code_seperate` (spelling intentional). The table lists
+the main merges immediately before client Phase 4B step 4.
 
 | Repository | Merge | Main | Release |
 | --- | --- | --- | --- |
@@ -23,7 +23,7 @@ for repo in CrowdGPT CrowdGPT-Server; do
     git -C "$repo" status --short --branch
     git -C "$repo" log -6 --oneline --decorate
 done
-git -C CrowdGPT merge-base --is-ancestor 1b81163 HEAD
+git -C CrowdGPT merge-base --is-ancestor 7bdc3b3 HEAD
 git -C CrowdGPT-Server merge-base --is-ancestor cf4256e HEAD
 ```
 
@@ -40,33 +40,26 @@ and `CrowdGPT-Server/docs/REFACTOR_PLAN.md` contain the phase history.
 | Client 4B.1 | `385021b` | [retry.py](../crowdgpt_client/transport/retry.py) handles GET failover and JSON POST retries. |
 | Client 4B.2 | `3a5092e` | [download.py](../crowdgpt_client/transport/download.py) and [cache.py](../crowdgpt_client/transport/cache.py) handle weight streams, resume, cache and prefetch. Cleanup skips partials held by another thread or process. |
 | Client 4B.3 | `9887156` | [upload.py](../crowdgpt_client/transport/upload.py) sends direct and chunked deltas, finalizes and polls. Once a direct upload switches to chunks, a polling timeout cannot restart the direct POST. |
+| Client 4B.4 | `b67b42c` | [UploadSlot](../crowdgpt_client/transport/lifecycle.py) serializes handoffs and owns worker startup, timing and shutdown. |
+| Manual update | `7bdc3b3` | A busy client defers installation after the 600-second wait. See [shutdown limits](TRANSPORT.md#pause-shutdown-and-update). |
 
-Before the main sync `server.py` has 10,391 lines. The client bundle has
-15,381 lines, including 9,642 outside generated regions (down from 10,110
-at 4A). Existing updaters need the embedded code. Edit modules under
+Existing updaters need the embedded code. Edit modules under
 `crowdgpt_client/`, register new ones in [the builder](../tools/build_client.py),
 add their marker pairs to `client.py`, then run `python tools/build_client.py`
 and commit both source and bundle. Leave the separate Metal block alone.
 
 ## First change to make
 
-1. Read [upload state and ownership](TRANSPORT.md#upload-state-in-clientpy).
-   In `client.py`, trace `_upload_active`, `_wait_for_upload`, `_bg_emit`,
-   `_submit_delta_background`, `_join_upload` and `_upload_delta_file`.
-   Search tests for direct patches of the five upload globals before moving them.
-2. Establish the focused test baseline below. Cover concurrent handoff and
-   thread start failure before changing ownership. Currently a single round
-   producer waits outside `_upload_lock`. The lock only protects publication
-   and startup. Preserve the repeated-task guard in `run_single_round_wrapper`.
-3. Move the worker lifecycle behind a single owner. Keep heartbeat polling
-   live during slot waits. A refusal before `hb.commit()` discards only the
-   waiting file. A pause or later refusal leaves a committed upload running.
-   The worker must release the file after its last reader, finish timing,
-   clear the task ID and forward rejection details without retaining tensors.
-4. Recheck desktop close, web and CLI shutdown, and between-round updates.
-   Record behavior changes separately. The idle manual update currently waits
-   up to 600 seconds. A second interrupt can force exit. See the
-   [shutdown inventory](TRANSPORT.md#pause-shutdown-and-update) for limits.
+1. Read the server plan under Phase 4 and review `coordinator/state/uploads.py`.
+   It already owns finalizer claims, completion records and cleanup.
+2. Trace `submit_delta`, `_init_upload`, `submit_chunk`, `_start_async_finalize`
+   and `_finalize_upload` through `process_decompressed_payload` in `server.py`.
+   Record file ownership, slot deadlines, HTTP responses and the durable
+   write order. Preserve the 3.3 direct admission check before body reads.
+3. Start with the server tests below. Check coverage for malformed payloads,
+   missing chunks, duplicate finalization, disk failures and task expiry or
+   pool changes between validation and commit. Add missing regression tests
+   before moving the parsing boundary.
 
 ## Verification
 
@@ -80,10 +73,19 @@ Run in the disposable client copy with Bash.
 
 ```bash
 python tools/build_client.py --check
-python -m pytest -o addopts=-s -q tests/test_{client_build,transport_upload,transport_contract,coordinator_rejected,upload_lifecycle,upload_slow_link,close_drain_rejected_upload,update_after_upload}.py
+python -m pytest -o addopts=-s -q tests/test_{upload_slot,client_build,transport_upload,transport_contract,coordinator_rejected,upload_lifecycle,upload_slow_link,close_drain_rejected_upload,update_after_upload,stop_after_current,update_while_idle}.py
 python -m pytest -o addopts=-s -q tests
 ```
 
+Run in the disposable server copy with the same environment.
+
+```bash
+python -m pytest -q tests/test_{direct_submit_admission,upload_state,upload_to_aggregation}.py
+```
+
+- Client `7bdc3b3` passed the bundle check, 176 focused tests and 1,504 full CPU tests
+  (44 skipped, one expected failure, 16 warnings). The server submission
+  subset passed all 38 tests at `cf4256e` with four warnings.
 - After the main sync the bundle check passed. The full CPU suites passed
   with 1,500 client tests (44 skipped, one expected failure, 16 warnings)
   and 677 server tests (one skipped, seven warnings).

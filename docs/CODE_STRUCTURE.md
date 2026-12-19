@@ -23,7 +23,8 @@ the files an existing installation receives.
 | Weight downloads | [download.py](../crowdgpt_client/transport/download.py) | Read inline weights, resume streamed files and guard partials across threads and processes. |
 | Weight cache | [cache.py](../crowdgpt_client/transport/cache.py) | Resolve Hugging Face files, validate URLs and hashes, prefetch missing files and prune old revisions. |
 | Delta submission | [upload.py](../crowdgpt_client/transport/upload.py) | Send direct or chunked uploads and poll for completion. The caller handles the response and removes the file. |
-| Round and upload lifecycle | `client.py` | See [transport ownership](TRANSPORT.md) for task retries, file handoff, shutdown and update limits. |
+| Background upload | [lifecycle.py](../crowdgpt_client/transport/lifecycle.py) | Serialize handoffs, filter UI events, finish timing and drain the worker. |
+| Round and UI integration | `client.py` | Own heartbeat, interpret responses, remove consumed files and apply [shutdown and update policy](TRANSPORT.md#pause-shutdown-and-update). |
 | Installation and release | `installer.py`, `tools/sign_release.py` | Install the application and sign release hashes. |
 
 ## Startup and task flow
