@@ -135,5 +135,34 @@ class ChoosingAutomatic(unittest.TestCase):
         restart.assert_not_called(); self.assertEqual(ran, [])
 
 
+
+class ManualUpdate(unittest.TestCase):
+    def test_busy_after_wait_defers_install_and_restart(self):
+        for uploading in (True, False):
+            with self.subTest(uploading=uploading):
+                api = SimpleNamespace(no_update=False, thread=None, emit=mock.Mock())
+                sleeps = []
+
+                def sleep(seconds):
+                    sleeps.append(seconds)
+                    if len(sleeps) == 600 and not uploading:
+                        api.thread = thread(True)
+
+                def inline(target, **kwargs):
+                    return SimpleNamespace(start=target)
+
+                with mock.patch.multiple(
+                    client, threading=SimpleNamespace(Thread=inline),
+                    time=SimpleNamespace(sleep=sleep),
+                    _upload_active=lambda: uploading or len(sleeps) < 600,
+                    check_for_update=mock.DEFAULT, _restart_self=mock.DEFAULT,
+                ) as calls:
+                    client.Api.update_now(api)
+                self.assertEqual(sleeps, [1] * 600)
+                calls["check_for_update"].assert_not_called()
+                calls["_restart_self"].assert_not_called()
+                self.assertIn("deferred", api.emit.call_args.args[1])
+
+
 if __name__ == "__main__":
     unittest.main()

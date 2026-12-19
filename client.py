@@ -13883,6 +13883,9 @@ class Api:
                 for _ in range(600):                      # never restart over an in-flight upload
                     if not _upload_active(): break
                     time.sleep(1)
+                if _upload_active() or (self.thread is not None and self.thread.is_alive()):
+                    self.emit("log", "Update deferred: training or upload still active. Try again when idle.")
+                    return
                 if check_for_update():
                     self.emit('log', "🔄 Updated to a new version, restarting..."); time.sleep(1.5); _restart_self(resume_training=False)
                 else: self.emit('log', "No update was installed (none available, or it failed signature verification).")
