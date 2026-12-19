@@ -19,7 +19,7 @@ the files an existing installation receives.
 | Engram rows | [engram.py](../crowdgpt_client/codecs/engram.py) | Select rows by update mass and pack Q4 values. |
 | Sign compression | [ngd1.py](../crowdgpt_client/codecs/ngd1.py) | Encode 1,024-value blocks and build individual compressed NGD1 frames. |
 | Sparse base updates | `crowd_sparse.py` | Encode sparse base coordinates separately from the Engram tail. |
-| Transport | `client.py` | `_submit_delta_background` hands the file to the uploader. Shutdown and update paths wait for it. |
+| Transport | `client.py` | See [transport ownership](TRANSPORT.md) for task retries, file handoff, shutdown and update limits. |
 | Installation and release | `installer.py`, `tools/sign_release.py` | Install the application and sign release hashes. |
 
 ## Startup and task flow

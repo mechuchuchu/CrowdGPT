@@ -54,7 +54,7 @@ def _install_stubs():
 
 
 _STUBBED = ("torch", "torch.nn", "torch.nn.functional", "torch.utils", "torch.utils.checkpoint",
-            "numpy", "requests", "requests.exceptions", "webview")
+            "numpy", "requests", "requests.exceptions", "webview", "crowd_relora")
 
 
 class _NeverClosedBytesIO(io.BytesIO):

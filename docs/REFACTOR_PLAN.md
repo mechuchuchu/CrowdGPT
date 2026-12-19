@@ -2,10 +2,10 @@
 
 ## Resume here
 
-**Checkpoint after Phase 3E, 2026-12-19.** Server state extraction is
-complete. Next is **Phase 4A in CrowdGPT**. Record task download and upload
-behavior before moving transport code. Keep the server submission path
-as the compatibility reference for these tests.
+**Checkpoint after Phase 4A, 2026-12-19.** Client transport behavior is
+recorded in `CrowdGPT/docs/TRANSPORT.md` and covered by regression tests.
+Next is **Phase 4B in CrowdGPT**. Extract retry and failover decisions first.
+Keep server submission behavior as the compatibility reference.
 
 The two Git repositories are independent. Both use the branch
 `code_seperate` (spelling intentional). The table records the original phase checkpoints.
@@ -67,7 +67,7 @@ Git objects or a source backup as well.
 | 1 | Separate Q4, NGD1 and dense conversions. Preserve legacy delivery. | Committed |
 | 2 | Separate device discovery, task interpretation and server settings | Committed |
 | 3 | Give server state explicit owners and preserve synchronization | Complete through 3E |
-| 4 | Separate task downloads, uploads, validation and commit | 4A next |
+| 4 | Separate task downloads, uploads, validation and commit | 4A complete, client 4B next |
 | 5 | Isolate client model, dataset, device placement and optimizers | Planned |
 | 6 | Extract pool matching, lifecycle, queue draining and aggregation | Planned |
 | 7 | Reduce the training round and HTTP endpoints to orchestration | Planned |
@@ -191,6 +191,10 @@ inspecting a checkout with unknown pending edits.
 
 ### 4A. Freeze task and upload behavior
 
+Completed in [the transport inventory](TRANSPORT.md) and
+[the transport tests](../tests/test_transport_contract.py). The inventory
+also records limits on shutdown, manual updates and upload failover.
+
 Trace `fetch_task_metadata`, `fetch_task`, `_wait_for_upload`,
 `_submit_delta_background`, `_upload_delta_file`, `_await_async_finalize`
 and `_join_upload`. Inventory every reader and writer of the upload lock,
@@ -224,6 +228,7 @@ the local runner, shutdown and update paths drain correctly, rejected
 submissions reach the UI and no new mandatory download is introduced.
 
 ```bash
+python -m pytest -o addopts=-s tests/test_transport_contract.py tests/test_coordinator_rejected.py
 python -m pytest -o addopts=-s tests/test_client_failover.py tests/test_multi_gpu_and_download_lock.py tests/test_client_delta_layout.py
 python -m pytest -o addopts=-s tests/test_upload_lifecycle.py tests/test_upload_slow_link.py tests/test_close_drain_rejected_upload.py tests/test_update_after_upload.py
 ```
