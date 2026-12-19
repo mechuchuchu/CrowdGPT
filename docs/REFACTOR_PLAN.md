@@ -2,10 +2,10 @@
 
 ## Resume here
 
-**Checkpoint after Phase 2, 2026-12-18.** The next implementation task is
-**Phase 3A in CrowdGPT-Server**. Add regression tests for delta file lifetime
-before moving any locks or changing who owns the queue. No Phase 3 production
-code has been written at this checkpoint.
+**Checkpoint after Phase 3A, 2026-12-19.** Next is **Phase 3B in
+CrowdGPT-Server**. Test bounded FIFO batches before moving the online
+queue into `coordinator/state/aggregation.py`. Keep the client unchanged
+as the compatibility reference during server state extraction.
 
 The two Git repositories are independent. Both use the branch
 `code_seperate` (spelling intentional). The table records the original phase checkpoints.
@@ -26,7 +26,7 @@ because the line numbers will change.
 
 Merged client `dfea3e2` and server `987f508` into the respective
 `code_seperate` branches. The pre-merge checkpoints are `b65d209` and
-`d5be5f6`. Phase 3A is still next. No queue or lock ownership changed.
+`d5be5f6`. No queue or lock ownership changed.
 
 The v4.33 MLX Metal block matches main. It is generated separately
 from the Phase 2 modules. The signed v4.33 manifest covers main's
@@ -66,7 +66,7 @@ Git objects or a source backup as well.
 | 0 | Establish baseline tests and wire comparisons | Initial checks done. Expand fixtures with each extraction. |
 | 1 | Separate Q4, NGD1 and dense conversions. Preserve legacy delivery. | Committed |
 | 2 | Separate device discovery, task interpretation and server settings | Committed |
-| 3 | Give server state explicit owners and preserve synchronization | **Next** |
+| 3 | Give server state explicit owners and preserve synchronization | 3A complete, 3B next |
 | 4 | Separate task downloads, uploads, validation and commit | Planned |
 | 5 | Isolate client model, dataset, device placement and optimizers | Planned |
 | 6 | Extract pool matching, lifecycle, queue draining and aggregation | Planned |
