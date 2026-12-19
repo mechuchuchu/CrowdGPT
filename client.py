@@ -11519,6 +11519,7 @@ class _MultiGpuMicrobatchRunner:
             _clear_accel_cache(dev)
 
 
+# BEGIN GENERATED crowdgpt_client/optimizers.py
 class _OffloadAdamW:
     """AdamW for GPU-resident parameters with the optimizer state in host RAM (rung 0).
 
@@ -11622,15 +11623,6 @@ class _MultiOpt:
         self.check_state_dict(state)
         for o, s in zip(self.opts, state["optimizers"]): o.load_state_dict(s)
 
-def _env_float_client(name, default):
-    raw = os.environ.get(name)
-    if raw is None or not str(raw).strip(): return float(default)
-    try:
-        v = float(raw)
-        return v if math.isfinite(v) and v > 0 else float(default)
-    except (TypeError, ValueError):
-        return float(default)
-
 class _EngramAdam:
     """Adam for the sparse engram table, with state only for the rows it has touched.
 
@@ -11645,7 +11637,8 @@ class _EngramAdam:
     and Adam on a zero gradient leaves the parameter unchanged, so storing only touched
     rows is exact, not an approximation.
     """
-    def __init__(self, params, lr=1e-4, betas=(0.9, 0.999), eps=1e-8):
+    def __init__(self, params, lr=1e-4, betas=(0.9, 0.999), eps=1e-8, *, row_budget=None):
+        self.row_budget = row_budget
         self.params = list(params)
         self.lr, self.betas, self.eps = float(lr), betas, float(eps)
         self.t = 0
@@ -11716,15 +11709,7 @@ class _EngramAdam:
                 self.n = start + count
                 slots = self.slot_of_row[rows]
             # Coalesced rows are unique. Tiles update disjoint rows with the same step count.
-            if _MX250_ATTN_DEVICE is not None:
-                from mx250_budget import host_available, gpu_available, choose_rows, BudgetError
-                available = host_available() if dev.type == "cpu" else gpu_available(dev)
-                try:
-                    block_rows = choose_rows(available, 1024, 8 * 4 * p.shape[1])
-                except BudgetError as exc:
-                    raise CohortAbort(str(exc)) from exc
-            else:
-                block_rows = len(rows)
+            block_rows = self.row_budget(p, len(rows)) if self.row_budget is not None else len(rows)
             for start in range(0, len(rows), block_rows):
                 pick = slice(start, start + block_rows)
                 batch_slots, batch_rows, batch_vals = slots[pick], rows[pick], vals[pick]
@@ -11761,18 +11746,8 @@ class _EngramAdam:
         self.slot_of_row, self.m, self.v = slot, m, v
 
 
-def _build_optimizers(model, lr=1e-4, force_mode=None, force_lr=False):
-    """force_mode: None = native, "adamw8bit" = force 8bit, "adamw32" = force fp32.
-    force_lr: True when a cross-checked cohort receives an explicit server `targetLr`
-    (prevents a local `CROWDGPT_CLIENT_*LR` env var from diverging from cohort peers).
-    Both must be preserved across OOM-driven rebuilds (_on_step_down) or a client will
-    silently flip back to native/1e-4 after a VRAM step-down and fail cross-check."""
-    if force_lr:
-        base_lr = float(lr)
-        eng_lr = float(lr)
-    else:
-        base_lr = _env_float_client("CROWDGPT_CLIENT_LR", lr)
-        eng_lr = _env_float_client("CROWDGPT_CLIENT_ENGRAM_LR", lr)
+def make_optimizers(model, *, base_lr, eng_lr, use_8bit, row_budget=None):
+    """Keep per-device groups in parameter order for checkpoint compatibility."""
     ep = list(model.engram.parameters())
     # Exclude 1D parameters (LayerNorm weights/biases) and token embeddings (wte/lm_head)
     # from weight decay: decaying LayerNorm gains toward 0 and shrinking unseen vocab rows
@@ -11783,7 +11758,7 @@ def _build_optimizers(model, lr=1e-4, force_mode=None, force_lr=False):
         no_decay = (p.dim() < 2) or n.endswith('wte.weight') or n.endswith('lm_head.weight')
         bucket = groups.setdefault(p.device.type, ([], []))
         bucket[1 if no_decay else 0].append(p)
-    use_8bit = (_predict_optim(train_backend, force_mode=force_mode) == "adamw8bit"); opts = []
+    opts = []
     offload = bool(getattr(model, "optim_offload", False)) and not use_8bit
     for dev_type, (decay_ps, nodecay_ps) in groups.items():
         pgs = []
@@ -11801,9 +11776,49 @@ def _build_optimizers(model, lr=1e-4, force_mode=None, force_lr=False):
         if o is None: o = torch.optim.AdamW(pgs, lr=base_lr, betas=(0.9, 0.95), weight_decay=0.01, **({} if dev_type in ('cpu', 'cuda') else {"foreach": False}))
         opts.append(o)
     ob = _MultiOpt(opts)
-    try: oe = _EngramAdam(ep, lr=eng_lr)
+    try: oe = _EngramAdam(ep, lr=eng_lr, row_budget=row_budget)
     except Exception: oe = torch.optim.AdamW(ep, lr=eng_lr, weight_decay=0.0)
     return ob, oe
+# END GENERATED crowdgpt_client/optimizers.py
+
+def _env_float_client(name, default):
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip(): return float(default)
+    try:
+        v = float(raw)
+        return v if math.isfinite(v) and v > 0 else float(default)
+    except (TypeError, ValueError):
+        return float(default)
+
+
+def _engram_step_rows(param, count):
+    if _MX250_ATTN_DEVICE is None:
+        return count
+    from mx250_budget import host_available, gpu_available, choose_rows, BudgetError
+    dev = param.device
+    available = host_available() if dev.type == "cpu" else gpu_available(dev)
+    try:
+        return choose_rows(available, 1024, 8 * 4 * param.shape[1])
+    except BudgetError as exc:
+        raise CohortAbort(str(exc)) from exc
+
+
+def _build_optimizers(model, lr=1e-4, force_mode=None, force_lr=False):
+    """force_mode: None = native, "adamw8bit" = force 8bit, "adamw32" = force fp32.
+    force_lr: True when a cross-checked cohort receives an explicit server `targetLr`
+    (prevents a local `CROWDGPT_CLIENT_*LR` env var from diverging from cohort peers).
+    Both must be preserved across OOM-driven rebuilds (_on_step_down) or a client will
+    silently flip back to native/1e-4 after a VRAM step-down and fail cross-check."""
+    if force_lr:
+        base_lr = float(lr)
+        eng_lr = float(lr)
+    else:
+        base_lr = _env_float_client("CROWDGPT_CLIENT_LR", lr)
+        eng_lr = _env_float_client("CROWDGPT_CLIENT_ENGRAM_LR", lr)
+    return make_optimizers(model, base_lr=base_lr, eng_lr=eng_lr,
+                           use_8bit=_predict_optim(train_backend, force_mode=force_mode) == "adamw8bit",
+                           row_budget=_engram_step_rows)
+
 
 def _clip_base_grads(model, max_norm=None):
     """Clip only dense base-model grads; engram rows are sparse and coalesce in SparseAdam.
