@@ -2,6 +2,9 @@
 
 ## Resume here
 
+Read the [agent handoff](HANDOFF.md) for the tested revisions, current
+verification results and first steps for the next change.
+
 **Checkpoint after Phase 4B step 3, 2026-12-19.** Blocking delta uploads
 and status polling live in `CrowdGPT/crowdgpt_client/transport/upload.py`.
 Next is **Phase 4B step 4 in CrowdGPT**. Move the background lifecycle while
@@ -49,8 +52,8 @@ for repo in CrowdGPT CrowdGPT-Server; do
     git -C "$repo" diff --stat
     git -C "$repo" diff --cached --stat
 done
-git -C CrowdGPT merge-base --is-ancestor a5db4a3 HEAD
-git -C CrowdGPT-Server merge-base --is-ancestor f0b555b HEAD
+git -C CrowdGPT merge-base --is-ancestor 9887156 HEAD
+git -C CrowdGPT-Server merge-base --is-ancestor 16a1791 HEAD
 ```
 
 An ancestry check exits with zero on success. If a revision is absent or
@@ -83,9 +86,8 @@ are outside the replacement scope.
 ### Reproduce a clean test snapshot
 
 Use a Python environment containing the project dependencies and pytest.
-The last local CPU runs used Python 3.12. The temporary environment at
-`/tmp/cgcheck/testenv/bin/python` may have disappeared. Check the interpreter
-before reuse. Client subprocess tests override `PYTHONPATH`, so dependencies
+The last local CPU runs used Python 3.12 at `/venv/main/bin/python`.
+Check the interpreter before reuse. Client subprocess tests override `PYTHONPATH`, so dependencies
 must be visible to a fresh interpreter. The client requires `-s` because it
 rewraps standard output. The commands below use one pytest process.
 
@@ -96,10 +98,10 @@ for repo in CrowdGPT CrowdGPT-Server; do
     mkdir "$snapshot/$repo"
     git -C "$repo" archive HEAD | tar -x -C "$snapshot/$repo"
 done
-export OMP_NUM_THREADS=2 CUDA_VISIBLE_DEVICES="" HF_HUB_OFFLINE=1
+clean_env=(env -i PATH="$PATH" HOME="$snapshot" OMP_NUM_THREADS=2 CUDA_VISIBLE_DEVICES="" HF_HUB_OFFLINE=1)
 printf 'Snapshot directory %s\n' "$snapshot"
-(cd "$snapshot/CrowdGPT" && python tools/build_client.py --check && python -m pytest -o addopts=-s -q tests)
-(cd "$snapshot/CrowdGPT-Server" && python -m pytest -q tests)
+(cd "$snapshot/CrowdGPT" && "${clean_env[@]}" python tools/build_client.py --check && "${clean_env[@]}" python -m pytest -o addopts=-s -q tests)
+(cd "$snapshot/CrowdGPT-Server" && "${clean_env[@]}" python -m pytest -q tests)
 ```
 
 This tests **committed HEAD only**. For an uncommitted change, copy the
@@ -139,7 +141,7 @@ Rollback revision and compatibility concerns
 
 Phase 1 extracted Engram row selection, Q4 encoding and NGD1 framing.
 Phase 2 extracted the child hardware probe, device selection helpers and
-task metadata parsing. The last CPU suite passed 1,412 tests with 29 skips
+task metadata parsing. The Phase 2 CPU suite passed 1,412 tests with 29 skips
 and one expected failure. Real GPU training, Windows installation, release
 signing and fleet rollout remain unverified.
 
