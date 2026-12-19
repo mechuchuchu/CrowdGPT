@@ -19,8 +19,9 @@ The standalone module has no network or environment dependencies.
 
 HTTP delays use integer `Retry-After` values with a one-second minimum,
 otherwise exponential waits from five to sixty seconds. Each event wait
-is capped at an hour. Direct delta POSTs, individual chunks, async polls
-and weight downloads retain their own retry rules in `client.py`.
+is capped at an hour. Direct delta POSTs, individual chunks and async polls
+retain their own retry rules in `client.py`. Weight transfers have a separate
+three-attempt budget with five and ten second delays in `download.py`.
 
 ## Getting a task and its weights
 
@@ -44,15 +45,32 @@ and weight downloads retain their own retry rules in `client.py`.
    header and lets the runner reparse metadata and set the ID. There is no
    second duplicate check at that point. A user stop mid-stream raises
    `KeyboardInterrupt`. A heartbeat cutoff returns an empty pair.
-4. `_download_file_with_progress` holds a per-path thread lock and a shared
-   file lock. It rechecks the destination, resumes the worker's partial file
-   with Range on 206, rewrites on 200 and publishes with `os.replace`.
-   Interruptions leave resumable bytes. It removes oversized or unsatisfiable
-   fragments. `fetch_weights_from_hf` checks published hashes on new downloads,
-   unlinks mismatches and cleans unused matching partials after loading.
-   `prune_hf_cache` also removes stale partials and prunes old blobs.
-   `prefetch_latest_hf_weights` waits for the upload when given a stop event
-   and uses the same cache without requesting a task.
+
+### Weight file ownership after Phase 4B step 2
+
+[download.py](../crowdgpt_client/transport/download.py) reads inline task
+streams and downloads shared blobs. Both paths close streamed responses on
+interruption. The client supplies the clock, HTTP calls, timeout, stop
+event, per-worker suffix and shared thread lock registry. The round runner
+still closes the heartbeat and the client loads tensors from completed files.
+
+1. `download_weight_file` takes the per-destination thread lock followed by
+   the OS lock on `<destination>.lock`. A waiting worker checks the completed
+   file again after acquiring both. Keep the lock file in place across
+   `os.replace` so every process locks the same object.
+2. The writer resumes `.part` or `.gpu-<tag>.part` with Range on 206, rewrites
+   on 200 and drops unsatisfiable or oversized fragments. It publishes a
+   complete file with `os.replace`. Interrupted downloads retain their bytes.
+3. [cache.py](../crowdgpt_client/transport/cache.py) validates the requested
+   hosts before making HEAD requests. `prepare_weight_files` checks advertised
+   SHA-256 values on newly downloaded files after publication and unlinks
+   mismatches. Existing cache hits still use identity and size.
+4. After loading, `cleanup_weight_parts` considers only the worker's suffix.
+   During pruning it considers all stale fragments. Both paths attempt the
+   writer's locks without waiting and skip busy destinations. The client
+   retains ownership of stale delta and updater file cleanup.
+5. `prefetch_latest_hf_weights` waits for the upload when given a stop event
+   and calls `prefetch_weight_files` without requesting a task.
 
 ## Upload state in client.py
 
@@ -117,6 +135,9 @@ the round runner, `prune_hf_cache`, `_check_updates_between_rounds`,
 ## Regression coverage
 
 Run the [Phase 4 checks](REFACTOR_PLAN.md#4a-freeze-task-and-upload-behavior).
+`test_transport_download.py` runs a writer in a separate process, checks
+both cleanup paths during the transfer and verifies that a waiting reader
+reuses the shared blob. It also covers range fallback and incomplete files.
 `test_transport_contract.py` scripts HTTP and time, blocks real worker threads
 on events and intercepts hard exit. `test_upload_slow_link.py` adds a throttled
 loopback connection. The coordinator refusal, window close and update suites

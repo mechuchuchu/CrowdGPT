@@ -192,13 +192,15 @@ os.close(fd)
             "STREAM_READ_TIMEOUT": 5,
             "requests": SimpleNamespace(get=fake_get),
         }
-        _load(("_cross_process_lock", "_download_file_with_progress"), dl_ns)
+        helpers = ("_cross_process_lock", "_download_lock", "_stream_weight_file",
+                   "download_weight_file", "_download_file_with_progress")
+        _load(helpers, dl_ns)
         # Use two separate in-process lock dicts to simulate two independent processes hitting the same file
         dl_ns2 = dict(dl_ns)
         dl_ns2["_DOWNLOAD_LOCKS"] = {}
         dl_ns2["_DOWNLOAD_LOCKS_GUARD"] = threading.Lock()
         dl_ns2["_PART_SUFFIX"] = ".gpu-b.part"
-        _load(("_cross_process_lock", "_download_file_with_progress"), dl_ns2)
+        _load(helpers, dl_ns2)
 
         out = []
         stop = threading.Event()

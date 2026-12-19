@@ -886,60 +886,197 @@ MAX_CACHED_REVISIONS = 1; MAX_HF_CACHE_GB = 6.0; STALE_PART_AGE_SEC = 60 * 60; S
 # existing .part/Range resume path handles the retry after a short timeout.
 STREAM_CONNECT_TIMEOUT = 15; STREAM_READ_TIMEOUT = 120
 
-def _dir_size_bytes(path: Path) -> int:
-    total = 0
-    try:
-        for p in path.rglob("*"):
-            if p.is_file():
-                try: total += p.stat().st_size
-                except Exception: pass
-    except Exception: pass
-    return total
+# BEGIN GENERATED crowdgpt_client/transport/cache.py
+def prune_weight_cache(root, revisions, cap_bytes, report):
+    """Keep the latest blobs per role, then remove oldest blobs above the cap."""
+    if not root.is_dir():
+        return
+    for path in root.iterdir():
+        if path.is_dir() and path.name != "blobs":
+            size = 0
+            for item in path.rglob("*"):
+                try:
+                    if item.is_file():
+                        size += item.stat().st_size
+                except OSError:
+                    pass
+            shutil.rmtree(path, ignore_errors=True)
+            report(f"[cache] removed legacy revision folder {path.name} ({size/1024**2:.0f} MB)")
+    blobs = root / "blobs"
+    groups = {}
+    for path in blobs.glob("*.safetensors"):
+        try:
+            stat = path.stat()
+        except OSError:
+            continue
+        role = path.name.split("__", 1)[0]
+        groups.setdefault(role, []).append((stat.st_mtime, path, stat.st_size))
 
-def _safe_rmtree(path: Path):
+    for role, files in groups.items():
+        files.sort(key=lambda item: item[0], reverse=True)
+        for _, path, size in files[revisions:]:
+            try:
+                path.unlink()
+                report(f"[cache] pruned old {role} weights ({size/1024**2:.0f} MB)")
+            except OSError:
+                pass
+
+    # Recheck the shared directory after per-role pruning, including failed removals.
+    retained = []
+    for path in blobs.glob("*.safetensors"):
+        try:
+            stat = path.stat()
+            retained.append((stat.st_mtime, path, stat.st_size))
+        except OSError:
+            continue
+    total = sum(size for _, _, size in retained)
+    retained.sort(key=lambda item: item[0])
+    for _, victim, size in retained[:-1]:
+        if total <= cap_bytes:
+            break
+        try:
+            victim.unlink()
+            total -= size
+            report(f"[cache] pruned {victim.name} for size cap ({size/1024**2:.0f} MB)")
+        except OSError:
+            pass
     try:
-        if path.is_dir(): shutil.rmtree(path, ignore_errors=True)
-    except Exception: pass
+        root.rmdir()
+    except OSError:
+        pass
+
+
+def hf_head_identity(url, head):
+    """Read the LFS content ID and size before following the CDN redirect."""
+    try:
+        response = head(url, allow_redirects=False, timeout=15)
+        headers = response.headers
+        cid = headers.get("X-Linked-Etag") or headers.get("ETag") or ""
+        cid = re.sub(r"[^0-9A-Za-z]", "", cid.replace("W/", ""))[:64] or None
+        size = headers.get("X-Linked-Size") or (headers.get("Content-Length") if response.status_code == 200 else None)
+        return cid, (int(size) if size and str(size).isdigit() else None)
+    except Exception:
+        return None, None
+
+
+def weight_blob_path(root, role, cid, size, revision):
+    blobs = root / "hf_weights" / "blobs"
+    blobs.mkdir(parents=True, exist_ok=True)
+    key = cid or ("rev-" + re.sub(r"[^0-9A-Za-z]", "", str(revision or "main"))[:40])
+    return blobs / f"{role}__{key}__{int(size or 0)}.safetensors"
+
+
+def _require_hf_url(url, label):
+    """Validate all coordinator-supplied URLs before making any requests."""
+    from urllib.parse import urlsplit
+    try:
+        u = urlsplit(str(url))
+        ok = u.scheme == "https" and u.hostname == "huggingface.co" and u.port in (None, 443) and not u.username
+    except ValueError:
+        ok = False
+    if not ok:
+        raise RuntimeError(f"{label}: weight URL is not on https://huggingface.co, refused: {str(url)[:120]}")
+    return url
+
+
+def _weight_sources(repo, revision, files, engram):
+    sources = []
+    for role in (("model", "engram") if engram else ("model",)):
+        info = files.get(role) or {}
+        label = f"{role}_bf16.safetensors"
+        url = info.get("url") or f"https://huggingface.co/{repo}/resolve/{revision}/{label}"
+        sources.append((role, label, _require_hf_url(url, label), info))
+    return sources
+
+
+def prepare_weight_files(md, se, emit, *, repo, engram, identity, head, blob_path, download, sha256):
+    """Resolve both files before announcing downloads. Return paths for tensor loading."""
+    config = md.get("weights") or {}
+    if config.get("source") != "huggingface":
+        raise RuntimeError("Task metadata does not advertise Hugging Face weights.")
+    revision = config.get("revision") or "main"
+    paths = {}
+    hits = []
+    missing = []
+    for role, label, url, info in _weight_sources(repo, revision, config.get("files") or {}, engram):
+        cid, hsize = identity(url)
+        size = info.get("size") or hsize
+        if not size:
+            try:
+                response = head(url, allow_redirects=True, timeout=30)
+                size = int(response.headers.get("content-length", 0) or 0) or None
+            except Exception:
+                pass
+        path = blob_path(role, cid, size, revision)
+        paths[role] = path
+        if path.exists():
+            actual = path.stat().st_size
+            cached = actual == int(size) if size is not None else actual > 10_000_000
+            if cached:
+                hits.append((label, cid))
+                continue
+        missing.append((label, url, path, size, (info.get("sha256") or "").lower()))
+    if missing:
+        emit("status", "downloading")
+        emit("overlay_show", {"title_key": "dl_weights", "indeterminate": False})
+        emit("log", f"Downloading {', '.join(job[0] for job in missing)} from Hugging Face...")
+        for label, url, path, size, want in missing:
+            download(url, path, emit, se, expected_size=size, label=label)
+            if want:
+                got = sha256(path)
+                if got != want:
+                    try:
+                        path.unlink()
+                    except OSError:
+                        pass
+                    raise RuntimeError(f"{label} SHA-256 mismatch: expected {want}, got {got}")
+    emit("log", f"Weight cache: {len(hits)}/{len(paths)} hit ({100 * len(hits) // len(paths)}%)")
+    for label, cid in hits:
+        version = (cid or "rev " + str(revision))[:10]
+        emit("log", f"♻️ {label} unchanged on Hugging Face ({version}…): using cached copy, no download")
+    for path in paths.values():
+        try:
+            os.utime(path, None)
+        except OSError:
+            pass
+    emit("overlay_hide", {})
+    emit("status", "preparing")
+    return paths
+
+
+def prefetch_weight_files(se, emit, *, repo, engram, get, identity, blob_path, download):
+    """Warm the latest revision without reserving a coordinator task."""
+    response = get(f"https://huggingface.co/api/models/{repo}", timeout=15)
+    if not response.ok:
+        return
+    revision = response.json().get("sha")
+    if not revision:
+        return
+    for role, label, url, _ in _weight_sources(repo, revision, {}, engram):
+        if se is not None and se.is_set():
+            return
+        cid, size = identity(url)
+        path = blob_path(role, cid, size, revision)
+        if path.exists() and (size is None or path.stat().st_size == int(size)):
+            continue
+        download(url, path, emit, se, expected_size=size, label=label)
+# END GENERATED crowdgpt_client/transport/cache.py
 
 def prune_hf_cache(keep_revision: str = None, log_fn=None):
-    """v2.9: weights live in hf_weights/blobs/<role>__<sha256>__<size>.safetensors (content-addressed).
-    Keep the newest MAX_CACHED_REVISIONS file per role; legacy per-revision folders (<= v2.8) are removed."""
+    """Prune shared weights and stale local worker and updater files."""
     def _log(msg):
         if log_fn is not None:
             try: log_fn(msg)
             except Exception: pass
         log.info(msg)
     try:
-        hf_root = CHECKPOINT_DIR / "hf_weights"
-        if hf_root.is_dir():
-            for p in list(hf_root.iterdir()):
-                if p.is_dir() and p.name != "blobs":
-                    sz = _dir_size_bytes(p); _safe_rmtree(p); _log(f"[cache] removed legacy revision folder {p.name} ({sz/1024**2:.0f} MB)")
-            blobs = hf_root / "blobs"
-            if blobs.is_dir():
-                groups = {}
-                for f in blobs.glob("*.safetensors"): groups.setdefault(f.name.split("__", 1)[0], []).append(f)
-                for role, fs in groups.items():
-                    fs.sort(key=lambda p: p.stat().st_mtime if p.exists() else 0, reverse=True)
-                    for f in fs[MAX_CACHED_REVISIONS:]:
-                        try: sz = f.stat().st_size; f.unlink(); _log(f"[cache] pruned old {role} weights ({sz/1024**2:.0f} MB)")
-                        except Exception: pass
-                files = sorted(blobs.glob("*.safetensors"), key=lambda p: p.stat().st_mtime if p.exists() else 0)
-                total = sum(f.stat().st_size for f in files if f.exists()); cap = int(MAX_HF_CACHE_GB * 1024**3)
-                while total > cap and len(files) > 1:
-                    victim = files.pop(0)
-                    try: sz = victim.stat().st_size; victim.unlink(); total -= sz; _log(f"[cache] pruned {victim.name} for size cap ({sz/1024**2:.0f} MB)")
-                    except Exception: pass
-            try:
-                if hf_root.is_dir() and not any(hf_root.iterdir()): hf_root.rmdir()
-            except Exception: pass
+        prune_weight_cache(CHECKPOINT_DIR / "hf_weights", MAX_CACHED_REVISIONS,
+                           int(MAX_HF_CACHE_GB * 1024**3), _log)
         now = time.time()
         try:
-            for part in CHECKPOINT_DIR.rglob("*.part"):
-                try:
-                    if now - part.stat().st_mtime > STALE_PART_AGE_SEC: part.unlink(); _log(f"[cache] removed stale {part.name}")
-                except Exception: pass
-        except Exception: pass
+            cleanup_weight_parts(CHECKPOINT_DIR, _DOWNLOAD_LOCKS, _DOWNLOAD_LOCKS_GUARD,
+                                 older_than=now - STALE_PART_AGE_SEC, on_remove=_log)
+        except OSError: pass
         try:
             if not _upload_active():
                 for f in _state_dir().glob("delta-*.gz"):       # a --gpu worker's deltas live in its own folder
@@ -9916,75 +10053,59 @@ def fetch_task_metadata(srv, h, se, emit, hb=None, stop_after=None):
             emit('log', f"Task metadata fetch failed: {e}"); _sleep_unless_stopped(se, 10, stop_after=stop_after, hb=hb)
     return None
 
-def _weight_cache_path(revision, filename):
-    rev = str(revision or "main").strip().replace("/", "_").replace("\\", "_")
-    d = CHECKPOINT_DIR / "hf_weights" / rev; d.mkdir(parents=True, exist_ok=True); return d / filename
-
-# The background prefetch and the next round can download the same blob; they must not
-# append to one .part file together, and cleanup must not delete a partial that is in use.
-_DOWNLOAD_LOCKS = {}
-_DOWNLOAD_LOCKS_GUARD = threading.Lock()
-
-
+# BEGIN GENERATED crowdgpt_client/transport/download.py
 @contextmanager
-def _cross_process_lock(lock_path, stop_evt=None, poll_s=0.2):
-    """Advisory cross-process file lock so two local --gpu workers never download the same
-    2 GB weight blob concurrently. Uses os.open (not builtins.open) and honors stop_evt."""
+def _cross_process_lock(lock_path, stop_evt=None, poll_s=0.2, *, blocking=True):
+    """Serialize workers on a stable sidecar. Cleanup can skip a busy file."""
     lock_path = Path(lock_path)
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
     acquired = False
+    windows = sys.platform == "win32" and msvcrt is not None
     try:
-        if sys.platform == "win32" and msvcrt is not None:
+        if windows:
             if os.fstat(fd).st_size == 0:
                 try:
                     os.write(fd, b"0")
                 except OSError:
                     pass
-            while True:
-                if stop_evt is not None and stop_evt.is_set():
-                    raise KeyboardInterrupt("Stop requested")
-                try:
-                    os.lseek(fd, 0, os.SEEK_SET)
-                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-                    acquired = True
-                    break
-                except OSError:
-                    if stop_evt is not None:
-                        if stop_evt.wait(poll_s):
-                            raise KeyboardInterrupt("Stop requested")
-                    else:
-                        time.sleep(poll_s)
         else:
             try:
                 import fcntl
             except ImportError:
-                fcntl = None
-            if fcntl is not None:
-                while True:
-                    if stop_evt is not None and stop_evt.is_set():
-                        raise KeyboardInterrupt("Stop requested")
-                    try:
-                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                        acquired = True
-                        break
-                    except BlockingIOError:
-                        if stop_evt is not None:
-                            if stop_evt.wait(poll_s):
-                                raise KeyboardInterrupt("Stop requested")
-                        else:
-                            time.sleep(poll_s)
-        yield
+                # Preserve the thread-only fallback on unsupported platforms.
+                yield True
+                return
+        while True:
+            if stop_evt is not None and stop_evt.is_set():
+                raise KeyboardInterrupt("Stop requested")
+            try:
+                if windows:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                else:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+                break
+            except OSError as exc:
+                if not windows and not isinstance(exc, BlockingIOError):
+                    raise
+                if not blocking:
+                    break
+                if stop_evt is None:
+                    time.sleep(poll_s)
+                elif stop_evt.wait(poll_s):
+                    raise KeyboardInterrupt("Stop requested")
+        yield acquired
     finally:
         if acquired:
             try:
-                if sys.platform == "win32" and msvcrt is not None:
+                if windows:
                     os.lseek(fd, 0, os.SEEK_SET)
                     msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
                 else:
-                    import fcntl
                     fcntl.flock(fd, fcntl.LOCK_UN)
-            except Exception:
+            except OSError:
                 pass
         try:
             os.close(fd)
@@ -9992,65 +10113,158 @@ def _cross_process_lock(lock_path, stop_evt=None, poll_s=0.2):
             pass
 
 
-def _download_file_with_progress(url, dest, emit, stop_evt, expected_size=None, label="file"):
-    with _DOWNLOAD_LOCKS_GUARD: lock = _DOWNLOAD_LOCKS.setdefault(Path(dest), threading.Lock())
-    with lock:
-        dest.parent.mkdir(parents=True, exist_ok=True)
+def _download_lock(dest, locks, guard):
+    with guard:
+        return locks.setdefault(dest, threading.Lock())
+
+
+def cleanup_weight_parts(root, locks, guard, *, suffix=None, older_than=None, on_remove=None):
+    """Sweep one worker's leftovers or all stale fragments, skipping live writers."""
+    for part in root.rglob("*" + (suffix or ".part")):
+        try:
+            worker = re.search(r"\.gpu-[0-9a-f]{8}\.part$", part.name)
+            if suffix == ".part" and worker:
+                continue
+            if older_than is not None and part.stat().st_mtime >= older_than:
+                continue
+            tail = suffix or (worker.group() if worker else ".part")
+            dest = part.with_name(part.name[:-len(tail)])
+            lock = _download_lock(dest, locks, guard)
+            if not lock.acquire(blocking=False):
+                continue
+            try:
+                with _cross_process_lock(dest.with_name(dest.name + ".lock"), blocking=False) as idle:
+                    if not idle:
+                        continue
+                    if older_than is not None and part.stat().st_mtime >= older_than:
+                        continue
+                    part.unlink()
+                    if on_remove:
+                        on_remove(f"[cache] removed stale {part.name}")
+            finally:
+                lock.release()
+        except (OSError, ValueError):
+            continue
+
+
+def download_weight_file(url, dest, emit, stop_evt, *, expected_size, label, locks, guard,
+                         suffix, get, timeout, clock=time):
+    """Recheck the destination under both locks before opening a worker partial."""
+    dest = Path(dest)
+    expected = int(expected_size) if expected_size is not None else None
+    with _download_lock(dest, locks, guard):
         with _cross_process_lock(dest.with_name(dest.name + ".lock"), stop_evt):
-            expected = int(expected_size) if expected_size is not None else None
             if dest.exists():
-                sz = dest.stat().st_size
-                if expected is not None and sz == expected: return dest
-                if expected is None and sz > 10_000_000: return dest
-                try: dest.unlink()
-                except Exception: pass
-            # The lock above serialises processes sharing one cache so a second --gpu worker
-            # reuses the finished blob instead of downloading 2 GB twice; each worker still
-            # writes into its own .gpu-<tag>.part for crash-safe resumption.
-            tmp = dest.with_suffix(dest.suffix + _PART_SUFFIX)
-            last_err = None
+                size = dest.stat().st_size
+                if size == expected or (expected is None and size > 10_000_000):
+                    return dest
+                dest.unlink()
+            tmp = dest.with_suffix(dest.suffix + suffix)
             for attempt in range(3):
-                if stop_evt.is_set(): raise KeyboardInterrupt("Stop requested")
-                try: done = tmp.stat().st_size if tmp.exists() else 0
-                except OSError: done = 0
+                if stop_evt is not None and stop_evt.is_set():
+                    raise KeyboardInterrupt("Stop requested")
+                done = tmp.stat().st_size if tmp.exists() else 0
                 if expected is not None and done > expected:
-                    # Stale/oversized fragment; a Range request would be unsatisfiable.
-                    try: tmp.unlink()
-                    except Exception: pass
+                    tmp.unlink()
                     done = 0
-                if expected is not None and done == expected:
-                    os.replace(tmp, dest); return dest
                 try:
-                    hdrs = {"Range": f"bytes={done}-"} if done > 0 else {}
-                    r = requests.get(url, headers=hdrs, stream=True, timeout=(STREAM_CONNECT_TIMEOUT, STREAM_READ_TIMEOUT), allow_redirects=True)
-                    if r.status_code == 416:
-                        if expected is not None and done >= expected:
-                            os.replace(tmp, dest); return dest
-                        try: tmp.unlink()
-                        except Exception: pass
-                        done = 0
-                        r.raise_for_status()
-                    if r.status_code not in (200, 206): r.raise_for_status()
-                    append = r.status_code == 206 and done > 0
-                    if not append: done = 0  # server ignored Range (or we had nothing): rewrite
-                    remaining = int(r.headers.get("content-length", 0) or 0)
-                    total = expected if expected is not None else done + remaining
-                    last_emit = 0.0
-                    with open(tmp, "ab" if append else "wb") as f:
-                        for chunk in r.iter_content(chunk_size=1024 * 1024):
-                            if stop_evt.is_set(): raise KeyboardInterrupt("Stop requested")
-                            if not chunk: continue
-                            f.write(chunk); done += len(chunk); now = time.time()
-                            if now - last_emit > 0.25: emit("overlay_progress", {"done": done, "total": total}); last_emit = now
-                    if expected is not None and done != expected: raise RuntimeError(f"Size mismatch for {label}: got {done}, expected {expected}")
-                    os.replace(tmp, dest); return dest
-                except KeyboardInterrupt:
-                    # Keep the partial file so a later run can resume from it.
-                    raise
-                except Exception as e:
-                    last_err = e
-                    if attempt < 2: emit("log", f"Download retry {attempt + 1} for {label}: {e}"); time.sleep(5 * (attempt + 1))
-            raise RuntimeError(f"Failed to download {label}: {last_err}")
+                    if done != expected:
+                        _stream_weight_file(url, tmp, done, expected, label, emit, stop_evt, get, timeout, clock)
+                    os.replace(tmp, dest)
+                    return dest
+                except Exception as exc:
+                    if attempt == 2:
+                        raise RuntimeError(f"Failed to download {label}: {exc}") from exc
+                    emit("log", f"Download retry {attempt + 1} for {label}: {exc}")
+                    clock.sleep(5 * (attempt + 1))
+
+
+def _stream_weight_file(url, tmp, done, expected, label, emit, stop_evt, get, timeout, clock):
+    headers = {"Range": f"bytes={done}-"} if done else {}
+    response = get(url, headers=headers, stream=True, timeout=timeout, allow_redirects=True)
+    try:
+        if response.status_code == 416:
+            tmp.unlink(missing_ok=True)
+        if response.status_code not in (200, 206):
+            response.raise_for_status()
+        if response.status_code != 206:
+            done = 0  # The server ignored Range. Replace the partial.
+        remaining = int(response.headers.get("content-length", 0) or 0)
+        total = expected if expected is not None else done + remaining
+        last_emit = 0.0
+        with open(tmp, "ab" if done else "wb") as out:
+            for chunk in response.iter_content(chunk_size=1024 * 1024):
+                if stop_evt is not None and stop_evt.is_set():
+                    raise KeyboardInterrupt("Stop requested")
+                if not chunk:
+                    continue
+                out.write(chunk)
+                done += len(chunk)
+                now = clock.time()
+                if now - last_emit > 0.25:
+                    emit("overlay_progress", {"done": done, "total": total})
+                    last_emit = now
+        if expected is not None and done != expected:
+            raise RuntimeError(f"Size mismatch for {label}: got {done}, expected {expected}")
+    finally:
+        if hasattr(response, "close"):
+            response.close()
+
+
+def read_inline_task(response, expected_bytes, emit, stopped, round_ended, clock):
+    """Return a metadata/view pair, an empty pair on cutoff, or None to retry."""
+    try:
+        length = int(response.headers.get("content-length", 0) or 0)
+        total = length if length > 0 else expected_bytes
+        # One buffer for the entire ~1.9 GiB payload. Avoid a second weight copy.
+        buf = bytearray()
+        last = 0.0
+        for chunk in response.iter_content(chunk_size=512 * 1024):
+            if not chunk:
+                continue
+            if stopped():
+                raise KeyboardInterrupt("Stop requested")
+            if round_ended():
+                emit("log", "Round ended while downloading weights; asking for the next task.")
+                return None, None
+            buf.extend(chunk)
+            now = clock.time()
+            if now - last > 0.25:
+                emit("overlay_progress", {"done": len(buf), "total": total})
+                last = now
+    finally:
+        response.close()
+    emit("overlay_progress", {"done": len(buf), "total": total})
+    emit("overlay_hide", {})
+    emit("status", "preparing")
+    if len(buf) < 4:
+        emit("log", f"/fl/task returned only {len(buf)} bytes; retrying")
+        clock.sleep(5)
+        return None
+    end = 4 + struct.unpack_from("<I", buf)[0]
+    if end > len(buf):
+        emit("log", "Truncated header; retrying")
+        clock.sleep(5)
+        return None
+    metadata = json.loads(buf[4:end].decode())
+    weights = memoryview(buf)[end:]
+    emit("log", f"/fl/task inline: metadata OK, weights={len(weights):,} bytes")
+    if len(weights) < expected_bytes:
+        emit("log", f"⚠️ inline truncated at {len(weights):,}; retrying")
+        clock.sleep(10)
+        return None
+    return metadata, weights
+# END GENERATED crowdgpt_client/transport/download.py
+
+_DOWNLOAD_LOCKS = {}
+_DOWNLOAD_LOCKS_GUARD = threading.Lock()
+
+def _download_file_with_progress(url, dest, emit, stop_evt, expected_size=None, label="file"):
+    return download_weight_file(
+        url, dest, emit, stop_evt, expected_size=expected_size, label=label,
+        locks=_DOWNLOAD_LOCKS, guard=_DOWNLOAD_LOCKS_GUARD, suffix=_PART_SUFFIX,
+        get=requests.get, timeout=(STREAM_CONNECT_TIMEOUT, STREAM_READ_TIMEOUT), clock=time,
+    )
 
 def _load_safetensors_flat(path, expected_numel, label="weights"):
     try: from safetensors.torch import load_file
@@ -10107,39 +10321,10 @@ def fetch_task(srv, h, prec, se, emit, hb=None):
                     if se.is_set() or (hb and hb.should_stop()): return None, None
                     time.sleep(1)
                 continue
-            cl_total = int(r.headers.get('content-length', 0) or 0)
-            total = cl_total if cl_total > 0 else EXPECTED_WEIGHT_BYTES
-            # One buffer, no list + join + full-payload slice: the inline
-            # payload is ~1.9 GiB, and the old path held two copies at once.
-            buf = bytearray(); done = 0; last = 0.0
-            for chunk in r.iter_content(chunk_size=512 * 1024):
-                if not chunk: continue
-                if se.is_set() or (hb and hb.should_stop()):
-                    r.close()
-                    # A heartbeat "task gone / round ended" is not a user stop. Raising
-                    # KeyboardInterrupt here made the caller set stop_event and go idle until
-                    # Start was pressed again — which is what parked clients for hours when a
-                    # round ended mid-download. Only se means the user asked to stop; a round
-                    # that ended just returns None, and the caller starts the next cycle.
-                    if se.is_set(): raise KeyboardInterrupt("Stop requested")
-                    emit('log', "Round ended while downloading weights; asking for the next task.")
-                    return None, None
-                buf.extend(chunk); done += len(chunk)
-                now = time.time()
-                if now - last > 0.25:
-                    emit('overlay_progress', {'done': done, 'total': total}); last = now
-            r.close()
-            emit('overlay_progress', {'done': done, 'total': total}); emit('overlay_hide', {}); emit('status', 'preparing')
-            if len(buf) < 4:
-                emit('log', f"/fl/task returned only {len(buf)} bytes; retrying"); time.sleep(5); continue
-            ml = struct.unpack('<I', buf[:4])[0]
-            if 4 + ml > len(buf):
-                emit('log', f"Truncated header; retrying"); time.sleep(5); continue
-            md = json.loads(bytes(buf[4:4 + ml]).decode()); wb = memoryview(buf)[4 + ml:]
-            emit('log', f"/fl/task inline: metadata OK, weights={len(wb):,} bytes")
-            if len(wb) < EXPECTED_WEIGHT_BYTES:
-                emit('log', f"⚠️ inline truncated at {len(wb):,}; retrying"); time.sleep(10); continue
-            return md, wb
+            result = read_inline_task(r, EXPECTED_WEIGHT_BYTES, emit, se.is_set,
+                                      lambda: hb and hb.should_stop(), time)
+            if result is not None:
+                return result
         except (AuthRejected, CoordinatorRejected):
             raise
         except KeyboardInterrupt:
@@ -10155,87 +10340,22 @@ def fetch_task(srv, h, prec, se, emit, hb=None):
 # =================== LOSS / TRAINING ===================
 
 def _hf_head_identity(url):
-    """(content_id, size) of a Hugging Face file WITHOUT following the CDN redirect.
-    HF answers the resolve URL with X-Linked-Etag (= sha256 of the LFS file) and X-Linked-Size, so this
-    is a tiny request that tells us whether the bytes changed, whatever the commit sha says."""
-    try:
-        r = requests.head(url, allow_redirects=False, timeout=15)
-        cid = r.headers.get("X-Linked-Etag") or r.headers.get("ETag") or ""
-        cid = re.sub(r"[^0-9A-Za-z]", "", cid.replace("W/", ""))[:64] or None
-        sz = r.headers.get("X-Linked-Size") or (r.headers.get("Content-Length") if r.status_code == 200 else None)
-        return cid, (int(sz) if sz and str(sz).isdigit() else None)
-    except Exception: return None, None
+    return hf_head_identity(url, requests.head)
 
 def _weight_blob_path(role, cid, size, revision):
-    d = CHECKPOINT_DIR / "hf_weights" / "blobs"; d.mkdir(parents=True, exist_ok=True)
-    key = cid or ("rev-" + re.sub(r"[^0-9A-Za-z]", "", str(revision or "main"))[:40])
-    return d / f"{role}__{key}__{int(size or 0)}.safetensors"
-
-def _require_hf_url(url, label):
-    """The coordinator names the weight URLs. Only https://huggingface.co is accepted, so a wrong or
-    hostile coordinator cannot point the client at another host (one on the user's LAN, say)."""
-    from urllib.parse import urlsplit
-    try: u = urlsplit(str(url)); ok = u.scheme == "https" and u.hostname == "huggingface.co" and u.port in (None, 443) and not u.username
-    except ValueError: ok = False
-    if not ok: raise RuntimeError(f"{label}: weight URL is not on https://huggingface.co, refused: {str(url)[:120]}")
-    return url
+    return weight_blob_path(CHECKPOINT_DIR, role, cid, size, revision)
 
 def fetch_weights_from_hf(md, se, emit):
-    wcfg = md.get("weights") or {}
-    if wcfg.get("source") != "huggingface": raise RuntimeError("Task metadata does not advertise Hugging Face weights.")
-    revision = wcfg.get("revision") or "main"; files = wcfg.get("files") or {}
-    model_info = files.get("model") or {}; engram_info = files.get("engram") or {}
-    model_url = model_info.get("url") or f"https://huggingface.co/{HF_MODEL_REPO_ID}/resolve/{revision}/model_bf16.safetensors"
-    engram_url = engram_info.get("url") or f"https://huggingface.co/{HF_MODEL_REPO_ID}/resolve/{revision}/engram_bf16.safetensors"
-    _require_hf_url(model_url, "model_bf16.safetensors")
-    if ENGRAM_ACTIVE: _require_hf_url(engram_url, "engram_bf16.safetensors")
-    # SHA-256 published by the coordinator (from the HF LFS listing); None/absent -> not verified
-    expected_sha = {"model": (model_info.get("sha256") or "").lower() or None,
-                    "engram": (engram_info.get("sha256") or "").lower() or None}
-    jobs = []     # (role, url, path, size, label, cached)
-    for role, url, info, label, active in (("model", model_url, model_info, "model_bf16.safetensors", True),
-                                           ("engram", engram_url, engram_info, "engram_bf16.safetensors", bool(ENGRAM_ACTIVE))):
-        if not active: continue
-        cid, hsize = _hf_head_identity(url)
-        size = info.get("size") or hsize
-        if not size:
-            try: size = int(requests.head(url, allow_redirects=True, timeout=30).headers.get("content-length", 0) or 0) or None
-            except Exception: pass
-        path = _weight_blob_path(role, cid, size, revision)
-        cached = path.exists() and ((size is not None and path.stat().st_size == int(size)) or (size is None and path.stat().st_size > 10_000_000))
-        jobs.append((role, url, path, size, label, cached, cid))
-    need = [j for j in jobs if not j[5]]
-    if need:
-        emit("status", "downloading"); emit("overlay_show", {"title_key": "dl_weights", "indeterminate": False})
-        emit("log", f"Downloading {', '.join(j[4] for j in need)} from Hugging Face...")
-        for role, url, path, size, label, cached, cid in need:
-            _download_file_with_progress(url, path, emit, se, expected_size=size, label=label)
-            want = expected_sha.get(role)
-            if want:
-                got = _sha256_file(path)
-                if got != str(want).lower():
-                    try: path.unlink()
-                    except OSError: pass
-                    raise RuntimeError(f"{label} SHA-256 mismatch: expected {want}, got {got}")
-    hits = sum(1 for j in jobs if j[5])
-    emit("log", f"Weight cache: {hits}/{len(jobs)} hit ({100 * hits // max(1, len(jobs))}%)")
-    for role, url, path, size, label, cached, cid in jobs:
-        if cached:
-            emit("log", f"♻️ {label} unchanged on Hugging Face ({(cid or 'rev ' + str(revision))[:10]}…): using cached copy, no download")
-        try: os.utime(path, None)            # mark as the one in use for pruning
-        except Exception: pass
-    emit("overlay_hide", {}); emit("status", "preparing")
-    paths = {j[0]: j[2] for j in jobs}
+    paths = prepare_weight_files(
+        md, se, emit, repo=HF_MODEL_REPO_ID, engram=ENGRAM_ACTIVE,
+        identity=_hf_head_identity, head=requests.head, blob_path=_weight_blob_path,
+        download=_download_file_with_progress, sha256=_sha256_file,
+    )
     iw = _load_safetensors_flat(paths["model"], EXPECTED_MODEL_SIZE, "model weights")
     ie = _load_safetensors_flat(paths["engram"], EXPECTED_ENGRAM_SIZE, "engram weights") if ENGRAM_ACTIVE else None
     try:
-        for p in CHECKPOINT_DIR.rglob("*" + _PART_SUFFIX):
-            if _PART_SUFFIX == ".part" and re.search(r"\.gpu-[0-9a-f]{8}\.part$", p.name): continue   # a --gpu worker's
-            busy = _DOWNLOAD_LOCKS.get(p.with_name(p.name[:-len(_PART_SUFFIX)]))
-            if busy is not None and busy.locked(): continue   # another thread is still downloading it
-            try: p.unlink()
-            except Exception: pass
-    except Exception: pass
+        cleanup_weight_parts(CHECKPOINT_DIR, _DOWNLOAD_LOCKS, _DOWNLOAD_LOCKS_GUARD, suffix=_PART_SUFFIX)
+    except OSError: pass
     return iw, ie
 
 def prefetch_latest_hf_weights(se=None, emit=None):
@@ -10247,19 +10367,11 @@ def prefetch_latest_hf_weights(se=None, emit=None):
     try:
         if os.environ.get("CROWDGPT_PREFETCH", "1") == "0": return
         if se is not None and not _wait_for_upload(se): return     # let the delta upload finish first
-        r = requests.get(f"https://huggingface.co/api/models/{HF_MODEL_REPO_ID}", timeout=15)
-        if not r.ok: return
-        revision = r.json().get("sha")
-        if not revision: return
-        for role, fn, active in (("model", "model_bf16.safetensors", True),
-                                 ("engram", "engram_bf16.safetensors", bool(ENGRAM_ACTIVE))):
-            if not active or (se is not None and se.is_set()): continue
-            url = f"https://huggingface.co/{HF_MODEL_REPO_ID}/resolve/{revision}/{fn}"
-            cid, size = _hf_head_identity(url)
-            path = _weight_blob_path(role, cid, size, revision)
-            if path.exists() and (size is None or path.stat().st_size == int(size)): continue
-            _download_file_with_progress(url, path, emit or (lambda *a, **k: None), se,
-                                         expected_size=size, label=fn)
+        prefetch_weight_files(
+            se, emit or (lambda *a, **k: None), repo=HF_MODEL_REPO_ID, engram=ENGRAM_ACTIVE,
+            get=requests.get, identity=_hf_head_identity, blob_path=_weight_blob_path,
+            download=_download_file_with_progress,
+        )
     except Exception as e:
         log.debug(f"prefetch skipped: {e}")
 

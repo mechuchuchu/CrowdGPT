@@ -2,10 +2,11 @@
 
 ## Resume here
 
-**Checkpoint after Phase 4B step 1, 2026-12-19.** Client coordinator
-retry and failover now live in `crowdgpt_client/transport/retry.py` in CrowdGPT.
-Next is **Phase 4B step 2 in CrowdGPT**. Move download and cache operations
-while preserving process locks, partial files and shared publication.
+**Checkpoint after Phase 4B step 2, 2026-12-19.** Client weight streams,
+resumable downloads and cache operations now live in
+`CrowdGPT/crowdgpt_client/transport/`. Next is **Phase 4B step 3 in CrowdGPT**.
+Move blocking uploads and status polling. Keep the worker lifecycle in
+the caller and compare request traces against the Phase 4A tests.
 See `CrowdGPT/docs/TRANSPORT.md` for the ownership inventory.
 
 The two Git repositories are independent. Both use the branch
@@ -68,7 +69,7 @@ Git objects or a source backup as well.
 | 1 | Separate Q4, NGD1 and dense conversions. Preserve legacy delivery. | Committed |
 | 2 | Separate device discovery, task interpretation and server settings | Committed |
 | 3 | Give server state explicit owners and preserve synchronization | Complete through 3E |
-| 4 | Separate task downloads, uploads, validation and commit | Client 4B step 1 complete |
+| 4 | Separate task downloads, uploads, validation and commit | Client 4B step 2 complete |
 | 5 | Isolate client model, dataset, device placement and optimizers | Planned |
 | 6 | Extract pool matching, lifecycle, queue draining and aggregation | Planned |
 | 7 | Reduce the training round and HTTP endpoints to orchestration | Planned |
@@ -162,6 +163,7 @@ finalization, cleanup and replay tests before changing transport.
 | Child discovery | `crowdgpt_client/hardware/probe.py` | Run in a fresh child. Keep environment setup before PyTorch import and the `@@HW@@` JSON prefix. |
 | Task settings | `crowdgpt_client/task_meta.py` | Preserve the ten-field result, logs, fallback defaults and codec reset on legacy tasks. |
 | Coordinator retry and failover | `crowdgpt_client/transport/retry.py` | Preserve request identity, rotation order and wait budgets across GET, init and finalize. |
+| Weight streams and shared cache | `crowdgpt_client/transport/download.py` and `cache.py` | Check resumed ranges, shared file replacement, worker-specific partials, cache hits and hash failures. |
 | Unmarked application code | `client.py` | Verify that regeneration leaves the edited region intact. |
 
 1. Locate every caller and check for source-based tests before extracting a
@@ -215,9 +217,10 @@ pause, hard shutdown and an update requested during upload.
    receives HTTP, sleep and stop callbacks from the bundled adapters.
    Standalone and bundled tests cover rotation, response handling, wait
    budgets, version headers and task identity.
-2. Move download and cache operations. Keep the cross-process lock and
-   shared file replacement behavior. Test competing clients and interrupted
-   downloads before changing heartbeat ownership.
+2. **Complete.** [Downloads](../crowdgpt_client/transport/download.py) and
+   [cache operations](../crowdgpt_client/transport/cache.py) preserve shared
+   publication and worker-specific partials. Cleanup checks the same thread
+   and process locks as writers. The round runner still owns heartbeat.
 3. Move blocking upload and status polling. Keep the single background
    uploader in the caller initially. Compare init metadata, chunk indexes,
    finalization requests and rejection handling against recorded requests.
@@ -232,6 +235,7 @@ submissions reach the UI and no new mandatory download is introduced.
 
 ```bash
 python -m pytest -o addopts=-s tests/test_transport_retry.py tests/test_transport_contract.py tests/test_coordinator_rejected.py
+python -m pytest -o addopts=-s tests/test_transport_download.py tests/test_weight_cache_status.py tests/test_ng_cache.py tests/test_gpu_select.py tests/test_client_contract.py
 python -m pytest -o addopts=-s tests/test_client_failover.py tests/test_multi_gpu_and_download_lock.py tests/test_client_delta_layout.py
 python -m pytest -o addopts=-s tests/test_upload_lifecycle.py tests/test_upload_slow_link.py tests/test_close_drain_rejected_upload.py tests/test_update_after_upload.py
 ```

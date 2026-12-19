@@ -96,8 +96,14 @@ class SharedDownloadTest(unittest.TestCase):
         self.assertEqual(max(overlap), 1)
 
     def test_cleanup_skips_partial_in_flight(self):
-        src = inspect.getsource(client.fetch_weights_from_hf)
-        self.assertIn("busy.locked()", src)
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "blob.safetensors"
+            part = dest.with_suffix(".safetensors.part")
+            part.write_bytes(b"partial")
+            lock = threading.Lock()
+            with lock:
+                client.cleanup_weight_parts(Path(tmp), {dest: lock}, threading.Lock(), suffix=".part")
+            self.assertEqual(part.read_bytes(), b"partial")
 
 
 if __name__ == "__main__":

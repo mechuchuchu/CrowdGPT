@@ -20,7 +20,9 @@ the files an existing installation receives.
 | Sign compression | [ngd1.py](../crowdgpt_client/codecs/ngd1.py) | Encode 1,024-value blocks and build individual compressed NGD1 frames. |
 | Sparse base updates | `crowd_sparse.py` | Encode sparse base coordinates separately from the Engram tail. |
 | Coordinator retry and failover | [retry.py](../crowdgpt_client/transport/retry.py) | GET and JSON POST helpers use the URLs, HTTP calls and wait callbacks supplied by the client. |
-| Downloads and uploads | `client.py` | See [transport ownership](TRANSPORT.md) for task retries, file handoff, shutdown and update limits. |
+| Weight downloads | [download.py](../crowdgpt_client/transport/download.py) | Read inline weights, resume streamed files and guard partials across threads and processes. |
+| Weight cache | [cache.py](../crowdgpt_client/transport/cache.py) | Resolve Hugging Face files, validate URLs and hashes, prefetch missing files and prune old revisions. |
+| Round and upload lifecycle | `client.py` | See [transport ownership](TRANSPORT.md) for task retries, file handoff, shutdown and update limits. |
 | Installation and release | `installer.py`, `tools/sign_release.py` | Install the application and sign release hashes. |
 
 ## Startup and task flow
