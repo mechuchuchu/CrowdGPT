@@ -20,7 +20,7 @@ The standalone module has no network or environment dependencies.
 HTTP delays use integer `Retry-After` values with a one-second minimum,
 otherwise exponential waits from five to sixty seconds. Each event wait
 is capped at an hour. Direct delta POSTs, individual chunks and async polls
-retain their own retry rules in `client.py`. Weight transfers have a separate
+use the retry rules in [upload.py](../crowdgpt_client/transport/upload.py). Weight transfers have a separate
 three-attempt budget with five and ten second delays in `download.py`.
 
 ## Getting a task and its weights
@@ -88,6 +88,13 @@ the round runner, `prune_hf_cache`, `_check_updates_between_rounds`,
 
 ## Delta ownership and network outcomes
 
+Phase 4B step 3 moved blocking requests into
+[upload.py](../crowdgpt_client/transport/upload.py). Its functions read
+the file and return the terminal HTTP response or propagate an error.
+The adapters in `client.py` provide HTTP functions, budgets, clocks,
+the worker stop event and log callbacks. The client still owns session
+checks, mapping responses to UI results, timing and file deletion.
+
 - The runner creates a temporary delta in the worker state directory and
   deletes it on write failure. `_submit_delta_background` waits for a free
   slot while heartbeat polling continues. A stop or refusal during that wait
@@ -101,8 +108,13 @@ the round runner, `prune_hf_cache`, `_check_updates_between_rounds`,
   Cache pruning skips stale deltas during an active upload.
 - Small files use direct POST with gzip encoding except for NGD1. Selected
   HTTP failures or exhausted direct retries lead to chunked submission.
-  Init adds byte count, chunk geometry and checksum. Each chunk retry reuses
-  the index, bytes and digest. Init can rotate on exceptions, but subsequent
+  The switch is one-way. Previously, an exception after a direct POST
+  fell back to chunks could trigger another direct POST even after the
+  server had accepted an async finalize. Chunked errors now propagate
+  directly to the caller.
+- Init adds byte count, chunk geometry and checksum. Each chunk retry reuses
+  the index, bytes and digest with a fresh stream. A size rejection halves
+  the chunk size down to 8 MiB. Init can rotate on exceptions, but subsequent
   chunk, finalize and status URLs use the original server argument. Keep
   this limitation visible when moving failover decisions.
 - Finalize requests async processing. A 202 starts `_await_async_finalize`
@@ -138,6 +150,8 @@ Run the [Phase 4 checks](REFACTOR_PLAN.md#4a-freeze-task-and-upload-behavior).
 `test_transport_download.py` runs a writer in a separate process, checks
 both cleanup paths during the transfer and verifies that a waiting reader
 reuses the shared blob. It also covers range fallback and incomplete files.
+`test_transport_upload.py` checks the standalone file lifetime, direct
+encoding, retry limits, chunk replay and status refusals.
 `test_transport_contract.py` scripts HTTP and time, blocks real worker threads
 on events and intercepts hard exit. `test_upload_slow_link.py` adds a throttled
 loopback connection. The coordinator refusal, window close and update suites

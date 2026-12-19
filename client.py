@@ -418,7 +418,6 @@ class CohortMemoryAbort(CohortAbort):
 class ArchIncompatible(Exception): pass
 class CoordinatorRejected(Exception):
     def __init__(self, message, status=None): super().__init__(message); self.status = status   # HTTP 403 or 426
-class UploadUnconfirmed(Exception): pass   # the delta may have landed, but the coordinator never said so
 
 def _parse_version(v):
     try: return tuple(int(x) for x in str(v).strip().split("-")[0].split(".")[:4])
@@ -10664,14 +10663,6 @@ def _train_step_safe(model, x, y, sl, ua, ad, ls, preview, ladder, emit):
             if not ladder.step_down(emit): emit('log', "💀 OOM even at CPU-only"); raise
             emit('log', f"   retrying same batch at ladder stage {ladder.stage}")
 
-def _sha256_hex(data): return hashlib.sha256(data).hexdigest()
-
-def _sha256_file(path, piece=8 * 1024 * 1024):
-    hs = hashlib.sha256()
-    with open(path, 'rb') as f:
-        for b in iter(lambda: f.read(piece), b''): hs.update(b)
-    return hs.hexdigest()
-
 # BEGIN GENERATED crowdgpt_client/transport/retry.py
 def coordinator_urls(primary, configured):
     """Keep the primary first and preserve the configured fallback order."""
@@ -10797,117 +10788,221 @@ def _get_with_failover(srv, path, *, headers=None, timeout=30, emit=None, se=Non
         headers=headers, timeout=timeout, params=params, stream=stream,
     )
 
-def _await_async_finalize(srv, h, upload_id, task_id, emit, se):
-    """Poll /fl/submit/status on the node that took the chunks until the async finalize lands.
+# BEGIN GENERATED crowdgpt_client/transport/upload.py
+class UploadUnconfirmed(Exception):
+    """The coordinator may have counted the upload. Do not send it again."""
 
-    Only that node knows the upload, so polling deliberately does not fail over.
-    Returns the terminal response (200 result, or the stored refusal)."""
-    deadline = time.monotonic() + SUBMIT_TRANSIENT_BUDGET_S
-    told = False
-    while True:
-        if se.is_set(): raise KeyboardInterrupt("Stop requested")
-        try:
-            r = requests.get(f"{srv}/fl/submit/status", headers=h,
-                             params={"uploadId": upload_id, "taskId": task_id}, timeout=30)
-        except Exception as e:
-            if time.monotonic() >= deadline: raise
-            emit("log", f"Finalize poll retry: {e}")
-            if se.wait(5): raise KeyboardInterrupt("Stop requested")
-            continue
-        if r.status_code == 202:
-            if time.monotonic() >= deadline:
-                raise RuntimeError(f"Async finalize still running after {SUBMIT_TRANSIENT_BUDGET_S}s")
-            if not told:
-                emit("log", "⏳ Server is finishing the upload in the background; waiting for its result...")
-                told = True
-            if se.wait(5): raise KeyboardInterrupt("Stop requested")
-            continue
-        return r
 
-def _chunked_submit_once(srv, h, delta_path, meta, emit, se, chunk_size):
-    total = os.path.getsize(delta_path); chunks = max(1, math.ceil(total / chunk_size)); checksum = _sha256_file(delta_path)
-    init_payload = {**meta, "totalBytes": total, "chunkSize": chunk_size, "chunks": chunks, "checksum": checksum}
-    emit("log", f"Initializing chunked upload: {chunks} chunks, {total / (1024 * 1024):.1f} MB total")
-    r = _post_json_with_retry(f"{srv}/fl/submit/init", init_payload, h, emit, se, timeout=60, retries=4, srv=srv, budget_s=SUBMIT_TRANSIENT_BUDGET_S)
-    if r.status_code == 413: raise RuntimeError("CHUNK_TOO_LARGE")
-    if not 200 <= r.status_code < 300: return r
-    j = r.json(); upload_id = j.get("uploadId")
-    if not upload_id: raise RuntimeError("Server did not return uploadId")
-    for idx in range(chunks):
-        if se.is_set(): raise KeyboardInterrupt("Stop requested")
-        start = idx * chunk_size; end = min(total, start + chunk_size)
-        with open(delta_path, 'rb') as f: f.seek(start); part = f.read(end - start)
-        part_sha = _sha256_hex(part); attempt = 0; chunk_deadline = time.monotonic() + SUBMIT_TRANSIENT_BUDGET_S
-        while True:
+def _sha256_file(path, piece=8 * 1024 * 1024):
+    digest = hashlib.sha256()
+    with open(path, "rb") as source:
+        for block in iter(lambda: source.read(piece), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def submit_delta(srv, headers, path, size, meta, emit, stop, *, direct_limit, post, sleep, chunked):
+    """Return the coordinator response without removing the completed file."""
+    if size <= direct_limit:
+        for attempt in range(3):
             try:
-                rr = requests.post(f"{srv}/fl/submit/chunk?uploadId={upload_id}&index={idx}", data=io.BytesIO(part), headers={**h, "Content-Type": "application/octet-stream", "X-Chunk-Sha256": part_sha}, timeout=300)
-                if rr.status_code == 413: raise RuntimeError("CHUNK_TOO_LARGE")
-                rr.raise_for_status(); break
-            except KeyboardInterrupt: raise
-            except Exception as e:
-                if "CHUNK_TOO_LARGE" in str(e): raise
-                if getattr(e, "response", None) is not None and e.response.status_code == 429:
-                    try: retry_after = max(1, int(e.response.headers.get("Retry-After", "60")))
-                    except (TypeError, ValueError): retry_after = 60
-                    emit("log", f"⏳ Server rate-limited chunk {idx+1}/{chunks}; waiting {retry_after}s"); time.sleep(min(retry_after, 3600)); continue
-                attempt += 1
-                if se.is_set() or time.monotonic() >= chunk_deadline: raise
-                emit("log", f"Chunk {idx + 1}/{chunks} retry {attempt}: {e}"); time.sleep(min(30, 2 ** attempt))
-        emit("overlay_progress", {"done": end, "total": total}); emit("log", f"  ✓ chunk {idx + 1}/{chunks} ({end / (1024 * 1024):.1f}/{total / (1024 * 1024):.1f} MB)")
-    emit("log", "Finalizing chunked upload...")
-    return _finalize_chunked_upload(srv, h, upload_id, emit, se, task_id=meta.get("taskId"))
+                response = _post_direct_delta(srv, headers, path, meta, post)
+            except UploadUnconfirmed:
+                raise
+            except Exception as exc:
+                if attempt == 2:
+                    emit("log", f"Direct submit failed: {exc}; trying chunked upload")
+                    break
+                sleep(2 ** attempt)
+                continue
+            if response.status_code not in (413, 429, 500, 502, 503, 504, 524):
+                return response
+            break
+    # A chunked finalize may still be running after polling times out.
+    # Never feed a failure from this session back into the direct retry loop.
+    return chunked(srv, headers, path, meta, emit, stop)
 
-def _finalize_chunked_upload(srv, h, upload_id, emit, se, clock=time.monotonic, task_id=None):
-    """POST /fl/submit/finalize. Asks for async finalize (202 + poll /fl/submit/status) when
-    supported; older synchronous coordinators ignore the flag and answer directly. Once an
-    attempt has gone unanswered (5xx, timeout, dropped connection), the coordinator may still
-    be working on it: a 409 then means "wait", and a 404 means it no longer knows the upload,
-    so neither is reported as a lost round."""
+
+def _post_direct_delta(srv, headers, path, meta, post):
+    request_headers = {"Content-Type": "application/octet-stream", **headers}
+    if meta.get("deltaCodec", "off") != "ngd1":
+        request_headers["Content-Encoding"] = "gzip"
+    # File-like bodies keep a slow but progressing connection alive.
+    with open(path, "rb") as source:
+        body = io.BytesIO(source.read())
+    return post(f"{srv}/fl/submit", headers=request_headers, data=body, timeout=600)
+
+
+def submit_chunked(srv, headers, path, meta, emit, stop, *, chunk_size, submit_once):
+    """Restart with smaller chunks on a size rejection, down to 8 MiB."""
+    minimum = 8 * 1024 * 1024
+    while True:
+        try:
+            return submit_once(srv, headers, path, meta, emit, stop, chunk_size)
+        except UploadUnconfirmed:
+            raise
+        except Exception as exc:
+            if chunk_size <= minimum or ("CHUNK_TOO_LARGE" not in str(exc) and "413" not in str(exc)):
+                raise
+            chunk_size = max(minimum, chunk_size // 2)
+            emit("log", f"Chunk too large. Reducing to {chunk_size / (1024 * 1024):.0f} MB and retrying.")
+
+
+def _post_delta_chunk(url, headers, part, progress, emit, stop, *, post, clock, budget_s):
+    request_headers = {**headers, "Content-Type": "application/octet-stream",
+                       "X-Chunk-Sha256": hashlib.sha256(part).hexdigest()}
+    deadline = clock.monotonic() + budget_s
+    attempt = 0
+    while True:
+        try:
+            # A failed POST may have consumed the stream. Rewind by creating a fresh one.
+            response = post(url, data=io.BytesIO(part), headers=request_headers, timeout=300)
+            if response.status_code == 413:
+                raise RuntimeError("CHUNK_TOO_LARGE")
+            response.raise_for_status()
+            return
+        except Exception as exc:
+            if "CHUNK_TOO_LARGE" in str(exc):
+                raise
+            refused = getattr(exc, "response", None)
+            if refused is not None and refused.status_code == 429:
+                try:
+                    delay = max(1, int(refused.headers.get("Retry-After", "60")))
+                except (TypeError, ValueError):
+                    delay = 60
+                emit("log", f"⏳ Server rate-limited chunk {progress}; waiting {delay}s")
+                clock.sleep(min(delay, 3600))
+                continue
+            attempt += 1
+            if stop.is_set() or clock.monotonic() >= deadline:
+                raise
+            emit("log", f"Chunk {progress} retry {attempt}: {exc}")
+            clock.sleep(min(30, 2 ** attempt))
+
+
+def submit_chunks_once(srv, headers, path, meta, emit, stop, chunk_size, *,
+                       post_json, post, clock, budget_s, finalize):
+    """Initialize a session, send its indexed chunks and request finalization."""
+    total = os.path.getsize(path)
+    chunks = max(1, (total + chunk_size - 1) // chunk_size)
+    payload = {**meta, "totalBytes": total, "chunkSize": chunk_size,
+               "chunks": chunks, "checksum": _sha256_file(path)}
+    mib = 1024 * 1024
+    emit("log", f"Initializing chunked upload: {chunks} chunks, {total / mib:.1f} MB total")
+    response = post_json(f"{srv}/fl/submit/init", payload, headers, emit, stop,
+                         timeout=60, retries=4, srv=srv, budget_s=budget_s)
+    if response.status_code == 413:
+        raise RuntimeError("CHUNK_TOO_LARGE")
+    if not 200 <= response.status_code < 300:
+        return response
+    upload_id = response.json().get("uploadId")
+    if not upload_id:
+        raise RuntimeError("Server did not return uploadId")
+    for index in range(chunks):
+        if stop.is_set():
+            raise KeyboardInterrupt("Stop requested")
+        start = index * chunk_size
+        end = min(total, start + chunk_size)
+        with open(path, "rb") as source:
+            source.seek(start)
+            part = source.read(end - start)
+        progress = f"{index + 1}/{chunks}"
+        url = f"{srv}/fl/submit/chunk?uploadId={upload_id}&index={index}"
+        _post_delta_chunk(url, headers, part, progress, emit, stop, post=post, clock=clock, budget_s=budget_s)
+        del part
+        emit("overlay_progress", {"done": end, "total": total})
+        emit("log", f"  ✓ chunk {progress} ({end / mib:.1f}/{total / mib:.1f} MB)")
+    emit("log", "Finalizing chunked upload...")
+    return finalize(srv, headers, upload_id, emit, stop, task_id=meta.get("taskId"))
+
+
+def finalize_upload(srv, headers, upload_id, emit, stop, *, task_id, clock, post_json,
+                    poll_status, pending_s, poll_s):
+    """A conflict after an unanswered POST may mean the first attempt is still running."""
     url = f"{srv}/fl/submit/finalize"
     payload = {"uploadId": upload_id, "async": True}
     if task_id is not None:
         payload["taskId"] = task_id
-    unanswered = 0; deadline = None; told = False
+    unanswered = 0
+    deadline = None
+    told = False
     while True:
         try:
-            r = _post_json_with_retry(url, payload, h, emit, se, timeout=900, retries=1, srv=srv,
-                                      quiet=(404, 409) if unanswered else ())
-        except KeyboardInterrupt: raise
-        except Exception as e:
+            response = post_json(url, payload, headers, emit, stop, timeout=900, retries=1, srv=srv,
+                                 quiet=(404, 409) if unanswered else ())
+        except Exception as exc:
             unanswered += 1
-            if deadline is None: deadline = clock() + FINALIZE_PENDING_WAIT_S
+            if deadline is None:
+                deadline = clock() + pending_s
             if clock() >= deadline:
-                raise UploadUnconfirmed(f"no answer to finalize for {FINALIZE_PENDING_WAIT_S // 60} min (last: {e})")
-            emit("log", f"Finalize retry {unanswered}: {e}")
-            if se.wait(min(FINALIZE_PENDING_POLL_S, 2 ** unanswered)): raise KeyboardInterrupt("Stop requested")
+                raise UploadUnconfirmed(f"no answer to finalize for {pending_s // 60} min (last: {exc})")
+            emit("log", f"Finalize retry {unanswered}: {exc}")
+            if stop.wait(min(poll_s, 2 ** unanswered)):
+                raise KeyboardInterrupt("Stop requested")
             continue
-        if r.status_code == 202:
-            return _await_async_finalize(srv, h, upload_id, task_id, emit, se)
-        if unanswered and r.status_code == 409:
+        if response.status_code == 202:
+            return poll_status(srv, headers, upload_id, task_id, emit, stop)
+        if unanswered and response.status_code == 409:
             if clock() >= deadline:
-                raise UploadUnconfirmed(f"the server was still finalizing it after {FINALIZE_PENDING_WAIT_S // 60} min")
+                raise UploadUnconfirmed(f"the server was still finalizing it after {pending_s // 60} min")
             if not told:
-                emit("log", f"⏳ The server is still finalizing this upload from the attempt that timed out; "
-                            f"checking every {FINALIZE_PENDING_POLL_S}s for up to {FINALIZE_PENDING_WAIT_S // 60} min")
+                emit("log", "⏳ The server is still finalizing this upload from the attempt that timed out; "
+                            f"checking every {poll_s}s for up to {pending_s // 60} min")
                 told = True
-            if se.wait(FINALIZE_PENDING_POLL_S): raise KeyboardInterrupt("Stop requested")
+            if stop.wait(poll_s):
+                raise KeyboardInterrupt("Stop requested")
             continue
-        if unanswered and r.status_code == 404:
+        if unanswered and response.status_code == 404:
             raise UploadUnconfirmed("the coordinator no longer knows this upload: the attempt that timed out "
                                     "most likely finished it, unless the server restarted in between")
-        return r
+        return response
+
+
+def poll_upload_status(srv, headers, upload_id, task_id, emit, stop, *, get, clock, budget_s):
+    """Poll only the coordinator that received the chunks, including on retries."""
+    deadline = clock() + budget_s
+    told = False
+    while True:
+        if stop.is_set():
+            raise KeyboardInterrupt("Stop requested")
+        try:
+            response = get(f"{srv}/fl/submit/status", headers=headers,
+                           params={"uploadId": upload_id, "taskId": task_id}, timeout=30)
+        except Exception as exc:
+            if clock() >= deadline:
+                raise
+            emit("log", f"Finalize poll retry: {exc}")
+        else:
+            if response.status_code != 202:
+                return response
+            if clock() >= deadline:
+                raise RuntimeError(f"Async finalize still running after {budget_s}s")
+            if not told:
+                emit("log", "⏳ Server is finishing the upload in the background; waiting for its result...")
+                told = True
+        if stop.wait(5):
+            raise KeyboardInterrupt("Stop requested")
+# END GENERATED crowdgpt_client/transport/upload.py
+
+def _await_async_finalize(srv, h, upload_id, task_id, emit, se):
+    return poll_upload_status(srv, h, upload_id, task_id, emit, se, get=requests.get,
+                              clock=time.monotonic, budget_s=SUBMIT_TRANSIENT_BUDGET_S)
+
+def _chunked_submit_once(srv, h, delta_path, meta, emit, se, chunk_size):
+    return submit_chunks_once(
+        srv, h, delta_path, meta, emit, se, chunk_size, post_json=_post_json_with_retry,
+        post=requests.post, clock=time, budget_s=SUBMIT_TRANSIENT_BUDGET_S, finalize=_finalize_chunked_upload,
+    )
+
+def _finalize_chunked_upload(srv, h, upload_id, emit, se, clock=time.monotonic, task_id=None):
+    return finalize_upload(
+        srv, h, upload_id, emit, se, task_id=task_id, clock=clock, post_json=_post_json_with_retry,
+        poll_status=_await_async_finalize, pending_s=FINALIZE_PENDING_WAIT_S, poll_s=FINALIZE_PENDING_POLL_S,
+    )
 
 def chunked_submit_delta(srv, h, delta_path, meta, emit, se):
-    chunk_size = UPLOAD_CHUNK_BYTES
-    while True:
-        try: return _chunked_submit_once(srv, h, delta_path, meta, emit, se, chunk_size)
-        except UploadUnconfirmed: raise
-        except Exception as e:
-            msg = str(e)
-            if ("CHUNK_TOO_LARGE" in msg or "413" in msg) and chunk_size > 8 * 1024 * 1024:
-                chunk_size = max(8 * 1024 * 1024, chunk_size // 2)
-                emit("log", f"Chunk too large. Reducing to {chunk_size / (1024 * 1024):.0f} MB and retrying."); continue
-            raise
+    return submit_chunked(srv, h, delta_path, meta, emit, se, chunk_size=UPLOAD_CHUNK_BYTES,
+                          submit_once=_chunked_submit_once)
 
 _MTP = {"loaded": False, "cfg": None}
 
@@ -12452,27 +12547,9 @@ def _upload_delta_file(srv, h, delta_path, delta_size, meta, emit, se):
     started = time.monotonic()
     timing = _upload_timing
     try:
-        if delta_size <= MAX_DIRECT_UPLOAD_BYTES:
-            r = None
-            for attempt in range(3):
-                try:
-                    with open(delta_path, 'rb') as f: body = f.read()
-                    _hdr = {"Content-Type": "application/octet-stream", **h}
-                    if meta.get("deltaCodec", "off") != "ngd1":
-                        _hdr["Content-Encoding"] = "gzip"
-                    r = requests.post(f"{srv}/fl/submit", headers=_hdr, data=io.BytesIO(body), timeout=600); body = None
-                    if r.status_code in (413, 429, 500, 502, 503, 504, 524):
-                        r = chunked_submit_delta(srv, h, delta_path, meta, emit, se)
-                    break
-                except UploadUnconfirmed: raise   # it may be in: sending it again would count it twice
-                except Exception as e:
-                    body = None
-                    if attempt == 2:
-                        emit('log', f"Direct submit failed: {e}; trying chunked upload")
-                        r = chunked_submit_delta(srv, h, delta_path, meta, emit, se)
-                    else:
-                        time.sleep(2 ** attempt)
-        else: r = chunked_submit_delta(srv, h, delta_path, meta, emit, se)
+        r = submit_delta(srv, h, delta_path, delta_size, meta, emit, se,
+                         direct_limit=MAX_DIRECT_UPLOAD_BYTES, post=requests.post,
+                         sleep=time.sleep, chunked=chunked_submit_delta)
         if r is not None and r.status_code == 200:
             try: j = r.json()
             except Exception: j = {}

@@ -22,6 +22,7 @@ the files an existing installation receives.
 | Coordinator retry and failover | [retry.py](../crowdgpt_client/transport/retry.py) | GET and JSON POST helpers use the URLs, HTTP calls and wait callbacks supplied by the client. |
 | Weight downloads | [download.py](../crowdgpt_client/transport/download.py) | Read inline weights, resume streamed files and guard partials across threads and processes. |
 | Weight cache | [cache.py](../crowdgpt_client/transport/cache.py) | Resolve Hugging Face files, validate URLs and hashes, prefetch missing files and prune old revisions. |
+| Delta submission | [upload.py](../crowdgpt_client/transport/upload.py) | Send direct or chunked uploads and poll for completion. The caller handles the response and removes the file. |
 | Round and upload lifecycle | `client.py` | See [transport ownership](TRANSPORT.md) for task retries, file handoff, shutdown and update limits. |
 | Installation and release | `installer.py`, `tools/sign_release.py` | Install the application and sign release hashes. |
 

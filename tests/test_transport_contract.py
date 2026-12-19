@@ -149,6 +149,25 @@ class TransportContract(unittest.TestCase):
         self.assertEqual(self.clock.delays, [2, 5, 5])
         self.emit.assert_any_call("task_end", {"taskId": META["taskId"], "result": "submitted", "detail": ""})
 
+    def test_direct_fallback_does_not_submit_again_after_async_poll_timeout(self):
+        self.path.write_bytes(b"abc")
+        self.http.post.side_effect = [
+            _response(413), _response(200, {"uploadId": "u"}), _response(200), _response(202),
+            _response(200),  # Would accept an unintended second direct submission.
+        ]
+        self.http.get.return_value = _response(202)
+        with mock.patch.multiple(client, MAX_DIRECT_UPLOAD_BYTES=3, SUBMIT_TRANSIENT_BUDGET_S=5):
+            ok = client._upload_delta_file(PRIMARY, HEADERS, self.path, 3, META, self.emit, self.clock)
+        root = PRIMARY + "/fl/submit"
+        self.assertEqual([c.args[0] for c in self.http.post.call_args_list], [
+            root, root + "/init", root + "/chunk?uploadId=u&index=0", root + "/finalize",
+        ])
+        self.assertFalse(ok)
+        self.assertFalse(self.path.exists())
+        self.assertEqual(self.clock.delays, [5])
+        self.emit.assert_any_call("task_end", {"taskId": META["taskId"], "result": "lost",
+                                              "detail": "Async finalize still running after 5s"})
+
     def test_async_deadline_stops_polling(self):
         self.http.get.return_value = _response(202)
         with mock.patch.object(client, "SUBMIT_TRANSIENT_BUDGET_S", 10):
