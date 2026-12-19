@@ -1,8 +1,26 @@
-# Client transport before extraction
+# Client transport and file ownership
 
 Phase 4A records the behavior of `client.py` on `code_seperate`. The client
 runs one round producer per process. A completed upload can overlap the next
 round. The following observations describe existing limits too.
+
+## Coordinator retries
+
+Phase 4B step 1 moved the shared GET and JSON POST loops to
+[retry.py](../crowdgpt_client/transport/retry.py). The bundled adapters read
+the configured servers and supply HTTP, logging, sleep and stop callbacks.
+The standalone module has no network or environment dependencies.
+
+| Request | Response handling | Wait accounting |
+| --- | --- | --- |
+| Task, status or heartbeat GET | Return the first HTTP response. Rotate on exceptions. | Sleep one second after the first exception and two after each later exception, including the last. |
+| Upload init POST | Wait on 409, 429, 500, 502, 503, 504 and 524 at the same URL. Rotate on exceptions. | HTTP delays and network backoff share a budget of requested waits. A delay for an HTTP response must fit. A network retry checks the amount already spent before sleeping. |
+| Finalize POST | Wait on 429 and 503. Pass 409 back to the finalize loop. | The caller requests a single attempt for exceptions. The outer loop owns the pending deadline. |
+
+HTTP delays use integer `Retry-After` values with a one-second minimum,
+otherwise exponential waits from five to sixty seconds. Each event wait
+is capped at an hour. Direct delta POSTs, individual chunks, async polls
+and weight downloads retain their own retry rules in `client.py`.
 
 ## Getting a task and its weights
 

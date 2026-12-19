@@ -11,6 +11,7 @@ MODULES = (
     "crowdgpt_client/codecs/ngd1.py",
     "crowdgpt_client/hardware/devices.py",
     "crowdgpt_client/task_meta.py",
+    "crowdgpt_client/transport/retry.py",
     PROBE,
 )
 BODY = "# Inline in client.py below this line.\n"

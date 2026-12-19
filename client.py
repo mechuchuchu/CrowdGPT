@@ -10560,109 +10560,130 @@ def _sha256_file(path, piece=8 * 1024 * 1024):
         for b in iter(lambda: f.read(piece), b''): hs.update(b)
     return hs.hexdigest()
 
-def orchestrator_urls(default=None):
-    """The primary URL plus CROWDGPT_ORCHESTRATORS (comma-separated), in order, without duplicates."""
-    urls = [str(default or DEFAULT_SERVER).rstrip("/")]
-    for item in (os.environ.get("CROWDGPT_ORCHESTRATORS") or "").split(","):
+# BEGIN GENERATED crowdgpt_client/transport/retry.py
+def coordinator_urls(primary, configured):
+    """Keep the primary first and preserve the configured fallback order."""
+    urls = [str(primary).rstrip("/")]
+    for item in (configured or "").split(","):
         item = item.strip().rstrip("/")
-        if item and item not in urls: urls.append(item)
+        if item and item not in urls:
+            urls.append(item)
     return urls
 
+
 def _failover_url(url, urls):
-    """The URL that follows `url` in the ring of orchestrators, or `url` itself when no base matches."""
+    """Advance a matching coordinator URL, preserving its path and query."""
     for i, base in enumerate(urls):
         if url.startswith(base):
-            rest = url[len(base):]
-            return urls[(i + 1) % len(urls)] + rest
+            return urls[(i + 1) % len(urls)] + url[len(base):]
     return url
 
-def _post_json_with_retry(url, payload, h, emit, se, timeout=60, retries=4, max_total_wait_s=7200, srv=None, quiet=(), budget_s=None):
-    # With budget_s set (e.g. /fl/submit/init), transient server/proxy statuses and network errors
-    # are waited out until the budget is spent. With budget_s=None (default, and _finalize_chunked_upload's
-    # single-shot probe), only 429/503 wait inline so 5xx/409 still surface to the caller's own logic.
-    last_err = None; real_attempts = 0; total_waited = 0.0; transient_waits = 0
-    limit_s = budget_s if budget_s is not None else max_total_wait_s
-    transient_codes = (409, 429, 500, 502, 503, 504, 524) if budget_s is not None else (429, 503)
-    urls = orchestrator_urls(srv)
-    current = url
-    while True:
-        if se.is_set(): raise KeyboardInterrupt("Stop requested")
-        try:
-            r = requests.post(current, json=payload, headers=h, timeout=timeout)
-            if r.status_code in transient_codes:
-                wait_s = None
-                _ra = r.headers.get("Retry-After") if getattr(r, "headers", None) else None
-                if _ra is not None:
-                    try: wait_s = max(1, int(_ra))
-                    except (TypeError, ValueError): wait_s = None
-                if wait_s is None: wait_s = min(60, 5 * 2 ** transient_waits)
-                if total_waited + wait_s > limit_s: return r
-                emit("log", f"⏳ {r.status_code} {current}; waiting {wait_s}s")
-                if se.wait(min(wait_s, 3600)): raise KeyboardInterrupt("Stop requested")
-                total_waited += wait_s; transient_waits += 1; continue
-            if 400 <= r.status_code < 500:
-                # A refused submit explains itself in the body, and raise_for_status() throws
-                # that away: the operator then sees only "400 Client Error: Bad Request" and
-                # cannot tell which server-side check failed. Cost of not doing this: a full
-                # night where every round was discarded as "Invalid sparse delta" with no
-                # visible reason.
-                try:
-                    detail = r.json().get("detail")
-                except Exception:
-                    detail = None
-                if r.status_code not in quiet:   # statuses the caller explains itself
-                    emit("log", f"❌ {r.status_code} refused by {current}: "
-                                f"{detail if detail is not None else r.text[:300]}")
-                if r.status_code not in (408, 425):
-                    return r  # The caller needs the coordinator's rejection and its response body.
-            r.raise_for_status(); return r
-        except KeyboardInterrupt: raise
-        except Exception as e:
-            last_err = e; real_attempts += 1
-            if budget_s is None and real_attempts >= retries: break
-            if budget_s is not None and total_waited >= budget_s: break
-            wait_s = min(60, 2 ** real_attempts) if budget_s is not None else min(20, 2 ** real_attempts)
-            nxt = _failover_url(current, urls)
-            if nxt != current:
-                emit("log", f"POST retry {real_attempts}/{retries} on {nxt}: {e}"); current = nxt
-            else:
-                emit("log", f"POST retry {real_attempts}/{retries}: {e}")
-            if se.wait(min(wait_s, 3600)):
-                raise KeyboardInterrupt("Stop requested")
-            total_waited += wait_s
-    raise RuntimeError(f"POST {url} failed: {last_err}")
 
-def _get_with_failover(srv, path, *, headers=None, timeout=30, emit=None, se=None,
-                       stream=False, params=None, retries=4):
-    """GET through the rotating orchestrator list.
-
-    A connection error or timeout moves to the next base URL; an HTTP response
-    (including 4xx/5xx) is returned unchanged so the caller keeps its existing
-    refusal handling. This is what lets a client waiting on a dead node move to
-    a live one instead of polling the dead address forever.
-    """
-    urls = orchestrator_urls(srv)
+def get_with_failover(urls, path, *, get, sleep, stopped, emit, retries, **request):
+    """Rotate only on exceptions. The task or heartbeat caller handles HTTP errors."""
     current = urls[0]
-    last = None
     for attempt in range(max(1, int(retries))):
-        if se is not None and se.is_set():
+        if stopped():
             raise KeyboardInterrupt("Stop requested")
         try:
-            return requests.get(f"{current}{path}", headers=headers, timeout=timeout,
-                                params=params, stream=stream)
+            return get(f"{current}{path}", **request)
         except Exception as exc:
             last = exc
             nxt = _failover_url(current, urls)
-            if nxt != current:
-                if emit is not None:
-                    emit('log', f"GET retry {attempt + 1}/{retries} on {nxt}: {exc}")
-                current = nxt
-            elif emit is not None:
-                emit('log', f"GET retry {attempt + 1}/{retries}: {exc}")
-            if se is not None and se.is_set():
+            if emit is not None:
+                target = f" on {nxt}" if nxt != current else ""
+                emit("log", f"GET retry {attempt + 1}/{retries}{target}: {exc}")
+            current = nxt
+            if stopped():
                 raise KeyboardInterrupt("Stop requested")
-            time.sleep(min(2, 2 ** attempt))
+            sleep(min(2, 2 ** attempt))
     raise RuntimeError(f"GET {path} failed on every orchestrator: {last}")
+
+
+def _post_retry_delay(status, headers, transient_waits, budget_s):
+    """Return the same-node delay, or None to let the caller handle the response."""
+    # Finalize probes handle 409 and unanswered requests in their own loop.
+    codes = (429, 503) if budget_s is None else (409, 429, 500, 502, 503, 504, 524)
+    if status not in codes:
+        return None
+    if headers:
+        try:
+            return max(1, int(headers.get("Retry-After")))
+        except (TypeError, ValueError):
+            pass
+    return min(60, 5 * 2 ** transient_waits)
+
+
+def post_json_with_retry(urls, url, payload, headers, *, post, wait, stopped, emit,
+                         timeout, retries, max_total_wait_s, quiet, budget_s):
+    """Init budgets count requested waits. Ordinary POSTs bound failed attempts."""
+    limit_s = max_total_wait_s if budget_s is None else budget_s
+    total_waited = 0.0
+    transient_waits = failures = 0
+    current = url
+    while True:
+        if stopped():
+            raise KeyboardInterrupt("Stop requested")
+        try:
+            response = post(current, json=payload, headers=headers, timeout=timeout)
+            status = response.status_code
+            delay = _post_retry_delay(status, getattr(response, "headers", None), transient_waits, budget_s)
+            if delay is not None:
+                if total_waited + delay > limit_s:
+                    return response
+                emit("log", f"⏳ {status} {current}; waiting {delay}s")
+                if wait(min(delay, 3600)):
+                    raise KeyboardInterrupt("Stop requested")
+                total_waited += delay
+                transient_waits += 1
+                continue
+            if 400 <= status < 500:
+                # Preserve the coordinator's refusal body for the UI.
+                try:
+                    detail = response.json().get("detail")
+                except Exception:
+                    detail = None
+                if status not in quiet:
+                    emit("log", f"❌ {status} refused by {current}: "
+                                f"{detail if detail is not None else response.text[:300]}")
+                if status not in (408, 425):
+                    return response
+            response.raise_for_status()
+            return response
+        except Exception as exc:
+            failures += 1
+            exhausted = failures >= retries if budget_s is None else total_waited >= budget_s
+            if exhausted:
+                last = exc
+                break
+            delay = min(20 if budget_s is None else 60, 2 ** failures)
+            nxt = _failover_url(current, urls)
+            target = f" on {nxt}" if nxt != current else ""
+            emit("log", f"POST retry {failures}/{retries}{target}: {exc}")
+            current = nxt
+            if wait(delay):
+                raise KeyboardInterrupt("Stop requested")
+            total_waited += delay
+    raise RuntimeError(f"POST {url} failed: {last}")
+# END GENERATED crowdgpt_client/transport/retry.py
+
+def orchestrator_urls(default=None):
+    return coordinator_urls(default or DEFAULT_SERVER, os.environ.get("CROWDGPT_ORCHESTRATORS"))
+
+def _post_json_with_retry(url, payload, h, emit, se, timeout=60, retries=4, max_total_wait_s=7200, srv=None, quiet=(), budget_s=None):
+    return post_json_with_retry(
+        orchestrator_urls(srv), url, payload, h, post=requests.post, wait=se.wait,
+        stopped=se.is_set, emit=emit, timeout=timeout, retries=retries,
+        max_total_wait_s=max_total_wait_s, quiet=quiet, budget_s=budget_s,
+    )
+
+def _get_with_failover(srv, path, *, headers=None, timeout=30, emit=None, se=None,
+                       stream=False, params=None, retries=4):
+    return get_with_failover(
+        orchestrator_urls(srv), path, get=requests.get, sleep=time.sleep,
+        stopped=se.is_set if se is not None else lambda: False, emit=emit, retries=retries,
+        headers=headers, timeout=timeout, params=params, stream=stream,
+    )
 
 def _await_async_finalize(srv, h, upload_id, task_id, emit, se):
     """Poll /fl/submit/status on the node that took the chunks until the async finalize lands.
