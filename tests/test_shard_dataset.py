@@ -6,8 +6,11 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
-import numpy as np
-import torch
+try:
+    import numpy as np
+    import torch
+except ImportError as exc:
+    raise unittest.SkipTest(f"needs numpy and torch: {exc}")
 
 import client
 from crowdgpt_client import dataset
