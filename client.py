@@ -3610,12 +3610,126 @@ def _optim_offload_ok(backend_name, device, optim_mode, emit=None):
         return False
     return True
 
+# BEGIN GENERATED crowdgpt_client/hardware/placement.py
+def _bf16_emulated_rocm():
+    """True on ROCm GPUs where bf16 is software-emulated rather than native: RDNA1/RDNA2
+    (gfx10xx — gfx1010..gfx1036) has no bf16 arithmetic in the ISA, so rocBLAS emulates the
+    GEMMs and every bf16 elementwise op pays convert overhead. Measured on gfx1030 (PRO V620,
+    ROCm 6.4, bs=2 sl=2048 full-model fwd+bwd+adamw32): emulated-bf16 autocast runs 332 tok/s
+    vs 1596 tok/s for fp32 — 4.8x slower; raw GEMM 9.6-11.0 TFLOPS bf16 vs 15.8-19.3 fp32.
+    The family-wide claim is inferred from the ISA (no RDNA1/2 part has native bf16; RDNA3 is
+    gfx11xx and CDNA2+ is gfx90a/gfx94x, both native), not measured on every variant. fp32 is
+    the faster, equally-valid path on gfx10xx, so autocast-bf16 is skipped there by default.
+    CROWDGPT_AUTOCAST=bf16 forces bf16 anyway; CROWDGPT_AUTOCAST=fp32 forces fp32 everywhere."""
+    try:
+        gfx = str(getattr(torch.cuda.get_device_properties(0), "gcnArchName", "") or "").split(":")[0]
+    except Exception:
+        return False
+    return gfx.startswith("gfx10")
+
+
+def _pick_autocast(backend):
+    if backend in ("DIRECTML", "CPU"):
+        return False, None
+    force = (os.environ.get("CROWDGPT_AUTOCAST") or "auto").strip().lower()
+    if force == "fp32":
+        return False, None
+    try:
+        if backend in ("CUDA", "ROCM") and torch.cuda.is_available():
+            # ROCm gfx10xx (RDNA1/2): bf16 "works" but is emulated and pathologically slow;
+            # prefer fp32 unless bf16 is explicitly forced via CROWDGPT_AUTOCAST.
+            skip = backend == "ROCM" and force != "bf16" and _bf16_emulated_rocm()
+            if not skip and torch.cuda.is_bf16_supported():
+                return True, torch.bfloat16
+        if backend == "XPU" and hasattr(torch, "xpu") and torch.xpu.is_bf16_supported():
+            return True, torch.bfloat16
+    except Exception:
+        pass
+    return False, None
+
+
+def training_precision(native, target):
+    """Return autocast, dtype and activation bytes, or None for an incompatible cohort."""
+    enabled, dtype = native
+    if target and target != "any":
+        if target == "bf16" and not enabled:
+            return None
+        if target != "bf16" and enabled:
+            enabled, dtype = False, None
+    return enabled, dtype, 2 if enabled else 4
+
+
+class PlacementBudget:
+    def __init__(self, *, layers, dim, hidden, vocab, block_params, reserve_gb):
+        self.layers = layers
+        self.dim = dim
+        self.hidden = hidden
+        self.vocab = vocab
+        self.block_params = block_params
+        self.reserve_gb = reserve_gb
+
+    def fixed_bytes(self, bs, sl, lc, cd):
+        """GPU bytes every placement needs whatever stays resident: activations, two streamed blocks,
+        the loss chunk's logits and the allocator reserve."""
+        return (
+            self.layers * bs * sl * self.dim * 4
+            + bs * sl * (self.dim * 12 + self.hidden * 3) * 4
+            + self.block_params * cd * 2
+            + bs * lc * self.vocab * 4 * 3
+            + int(self.reserve_gb * 1024**3)
+        )
+
+    def plan(self, device, backend_name, budget_gb, bs, sl, u8, loss_chunk, act_bytes, offload):
+        if backend_name == "ROCM":
+            try:
+                rocm_chunk = max(64, min(512, int(os.environ.get("CROWDGPT_ROCM_LOSS_CHUNK", "128"))))
+            except ValueError:
+                rocm_chunk = 128
+            loss_chunk = min(loss_chunk, rocm_chunk)
+        if device is None or device.type == "cpu":
+            return False, 0, loss_chunk
+        GB = 1024**3
+        cd = act_bytes if act_bytes is not None else (2 if device.type in ("cuda", "xpu") else 4)
+        budget = int(max(0.0, budget_gb) * GB)
+        per_block = self.block_params
+        head_params = self.vocab * self.dim
+        opt_b = 0 if offload else (2 if u8 else 8)  # offload: Adam state lives in host RAM
+
+        def fixed_cost(lc):
+            return self.fixed_bytes(bs, sl, lc, cd)
+
+        blk_res = per_block * (4 + 4 + opt_b)
+        head_res = head_params * (4 + 4 + opt_b)
+        head_stream = head_params * cd * 2
+        lc = loss_chunk
+        while lc > 32 and budget - fixed_cost(lc) <= head_stream:
+            lc //= 2
+        fixed = fixed_cost(lc)
+        remaining = budget - fixed
+        head_gpu, n = False, 0
+        if remaining > head_stream:
+            n = int((remaining - head_stream) // blk_res)
+            n = max(0, min(self.layers, n))
+            if n == self.layers and remaining >= self.layers * blk_res + head_res:
+                head_gpu = True
+            elif remaining >= head_res + blk_res:
+                # Keeping the head on the GPU is cheaper than offloading it and
+                # copying it back every step; stream the blocks that do not fit.
+                n = max(0, min(self.layers - 1, int((remaining - head_res) // blk_res)))
+                head_gpu = True
+        if backend_name == "DIRECTML":
+            head_gpu, n = False, min(n, 2)
+        return head_gpu, n, lc
+# END GENERATED crowdgpt_client/hardware/placement.py
+
+def _placement_budget():
+    return PlacementBudget(layers=N_LAYERS, dim=DIM, hidden=MLP_HIDDEN, vocab=VOCAB_SIZE,
+                           block_params=_bytes_per_block_params(), reserve_gb=ALLOCATOR_RESERVE_GB)
+
+
 def _placement_fixed_bytes(bs, sl, lc, cd):
-    """GPU bytes every placement needs whatever stays resident: activations, two streamed blocks,
-    the loss chunk's logits and the allocator reserve."""
-    return (N_LAYERS * bs * sl * DIM * 4 + bs * sl * (DIM * 12 + MLP_HIDDEN * 3) * 4
-            + _bytes_per_block_params() * cd * 2 + bs * lc * VOCAB_SIZE * 4 * 3
-            + int(ALLOCATOR_RESERVE_GB * 1024 ** 3))
+    return _placement_budget().fixed_bytes(bs, sl, lc, cd)
+
 
 def _min_round_vram_gb(bs=2, sl=MAX_SEQ_LEN, act_bytes=4):
     """The smallest GPU footprint a round can get down to: every block and the head streamed, loss
@@ -12528,36 +12642,6 @@ def _write_delta_file(path, header_bytes, model, iw_bf16, engram_arrays, level=6
             for i in range(0, len(mv), piece): gz.write(mv[i:i + piece])
     return os.path.getsize(path)
 
-def _bf16_emulated_rocm():
-    """True on ROCm GPUs where bf16 is software-emulated rather than native: RDNA1/RDNA2
-    (gfx10xx — gfx1010..gfx1036) has no bf16 arithmetic in the ISA, so rocBLAS emulates the
-    GEMMs and every bf16 elementwise op pays convert overhead. Measured on gfx1030 (PRO V620,
-    ROCm 6.4, bs=2 sl=2048 full-model fwd+bwd+adamw32): emulated-bf16 autocast runs 332 tok/s
-    vs 1596 tok/s for fp32 — 4.8x slower; raw GEMM 9.6-11.0 TFLOPS bf16 vs 15.8-19.3 fp32.
-    The family-wide claim is inferred from the ISA (no RDNA1/2 part has native bf16; RDNA3 is
-    gfx11xx and CDNA2+ is gfx90a/gfx94x, both native), not measured on every variant. fp32 is
-    the faster, equally-valid path on gfx10xx, so autocast-bf16 is skipped there by default.
-    CROWDGPT_AUTOCAST=bf16 forces bf16 anyway; CROWDGPT_AUTOCAST=fp32 forces fp32 everywhere."""
-    try:
-        gfx = str(getattr(torch.cuda.get_device_properties(0), "gcnArchName", "") or "").split(":")[0]
-    except Exception:
-        return False
-    return gfx.startswith("gfx10")
-
-def _pick_autocast(backend):
-    if backend in ("DIRECTML", "CPU"): return False, None
-    force = (os.environ.get("CROWDGPT_AUTOCAST") or "auto").strip().lower()
-    if force == "fp32": return False, None
-    try:
-        if backend in ("CUDA", "ROCM") and torch.cuda.is_available():
-            # ROCm gfx10xx (RDNA1/2): bf16 "works" but is emulated and pathologically slow;
-            # prefer fp32 unless bf16 is explicitly forced via CROWDGPT_AUTOCAST.
-            skip = backend == "ROCM" and force != "bf16" and _bf16_emulated_rocm()
-            if not skip and torch.cuda.is_bf16_supported(): return True, torch.bfloat16
-        if backend == "XPU" and hasattr(torch, "xpu") and torch.xpu.is_bf16_supported(): return True, torch.bfloat16
-    except Exception: pass
-    return False, None
-
 def _cpu_calibration_batch(x, y, full_sl):
     try: limit = int(os.environ.get("CROWDGPT_CPU_CAL_TOKENS", "32"))
     except (TypeError, ValueError): limit = 32
@@ -13067,18 +13151,14 @@ def run_single_round_wrapper(srv, at, se, emit, stop_after=None):
 
         # Resolve autocast BEFORE model build so the VRAM planner sees the
         # ACTUAL activation dtype, not the client's native one.
-        _ua, _ad = _pick_autocast(train_backend)
-        if cohort_mode and cc_autocast and cc_autocast != "any":
-            wants_bf16 = (cc_autocast == "bf16")
-            if wants_bf16 and not _ua:
-                emit('log', f"[COHORT] cannot reach bf16 on {train_backend} — aborting round"); return
-            elif not wants_bf16 and _ua:
-                emit('log', f"[COHORT] server requires fp32 — disabling autocast"); _ua, _ad = False, None
-        ua, ad = _ua, _ad
-
-        # Planner overrides from the ACTUAL (post-cohort) plan.
+        native = _pick_autocast(train_backend)
+        precision = training_precision(native, cc_autocast if cohort_mode else None)
+        if precision is None:
+            emit('log', f"[COHORT] cannot reach bf16 on {train_backend} — aborting round"); return
+        ua, ad, _act_bytes_override = precision
+        if native[0] and not ua:
+            emit('log', "[COHORT] server requires fp32 — disabling autocast")
         _u8_override = True if optim_mode == "adamw8bit" else (False if optim_mode == "adamw32" else None)
-        _act_bytes_override = 2 if ua else 4
 
         emit('task', _task_event(md, tid, cc_steps, cr))
         emit('status', 'preparing'); emit('log', "Preparing model...")

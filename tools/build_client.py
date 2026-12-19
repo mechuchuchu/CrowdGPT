@@ -10,6 +10,7 @@ MODULES = (
     "crowdgpt_client/codecs/engram.py",
     "crowdgpt_client/codecs/ngd1.py",
     "crowdgpt_client/hardware/devices.py",
+    "crowdgpt_client/hardware/placement.py",
     "crowdgpt_client/task_meta.py",
     "crowdgpt_client/model.py",
     "crowdgpt_client/optimizers.py",
