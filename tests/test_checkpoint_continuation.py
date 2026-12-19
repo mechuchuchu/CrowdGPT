@@ -165,6 +165,24 @@ class CheckpointContinuation(unittest.TestCase):
                     self.assertEqual(va, vb, f"optimizer state {name}.{k} differs")
         self.assertEqual(group_hyperparams((ob, oe)), group_hyperparams((ob2, oe2)))
 
+    def test_resume_package_checkpoint_in_bundle(self):
+        from crowdgpt_client.checkpoint import UnitCheckpointStore
+        from crowdgpt_client.optimizers import make_optimizers
+
+        model = TinyModel()
+        opts = make_optimizers(model, base_lr=LR, eng_lr=LR, use_8bit=False)
+        self.optimizer_step(model, opts, 0)
+        store = UnitCheckpointStore("interop", 1, client.CHECKPOINT_DIR)
+        store.maybe_save(model, opts, micro_step=ACCUM, tt=8, loss_sum=1.0,
+                         loss_sq=1.0, loss_count=1, opt_steps=1)
+        restored, fresh_opts = self.new_unit()
+        counters = client.UnitCheckpoint("interop", 1).load(restored, fresh_opts)
+        self.assertEqual(counters["micro_step"], ACCUM)
+        self.optimizer_step(model, opts, 1)
+        self.optimizer_step(restored, fresh_opts, 1)
+        for name, value in model.state_dict().items():
+            self.assertTrue(torch.equal(value, restored.state_dict()[name]), name)
+
 
 if __name__ == "__main__":
     unittest.main()

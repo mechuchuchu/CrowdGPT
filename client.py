@@ -303,24 +303,19 @@ _ED_L = 2 ** 252 + 27742317777372353535851937790883648493
 _ED_D = (-121665 * pow(121666, _ED_P - 2, _ED_P)) % _ED_P
 _ED_I = pow(2, (_ED_P - 1) // 4, _ED_P)
 
-class UnitCheckpoint:
+# BEGIN GENERATED crowdgpt_client/checkpoint.py
+class UnitCheckpointStore:
     """Opt-in mid-unit resume: model + optimizer + counters every N steps.
 
     Off by default because a full state dict is ~1.4 GB. Enable with
     CROWDGPT_UNIT_CHECKPOINT_EVERY=<steps>; a checkpoint is keyed by task id and
     removed once the delta is handed to the uploader.
     """
-    def __init__(self, task_id, every):
+    def __init__(self, task_id, every, state_dir):
         safe = re.sub(r"[^0-9A-Za-z_.-]", "_", str(task_id))[:120]
-        self.path = _state_dir() / "unit_resume" / f"{safe}.pt"
+        self.path = state_dir / "unit_resume" / f"{safe}.pt"
         self.every = max(0, int(every))
         self._last = 0
-
-    @classmethod
-    def from_env(cls, task_id):
-        try: every = int(os.environ.get("CROWDGPT_UNIT_CHECKPOINT_EVERY", "0") or 0)
-        except ValueError: every = 0
-        return cls(task_id, every)
 
     @property
     def enabled(self): return self.every > 0
@@ -365,6 +360,17 @@ class UnitCheckpoint:
     def clear(self):
         try: self.path.unlink(missing_ok=True)
         except OSError as e: log.warning(f"Could not delete unit checkpoint {self.path}: {e}")
+# END GENERATED crowdgpt_client/checkpoint.py
+
+class UnitCheckpoint(UnitCheckpointStore):
+    def __init__(self, task_id, every):
+        super().__init__(task_id, every, _state_dir())
+
+    @classmethod
+    def from_env(cls, task_id):
+        try: every = int(os.environ.get("CROWDGPT_UNIT_CHECKPOINT_EVERY", "0") or 0)
+        except ValueError: every = 0
+        return cls(task_id, every)
 
 def _ed_recover_x(y, sign):
     if y >= _ED_P: return None
