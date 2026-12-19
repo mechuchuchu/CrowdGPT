@@ -283,7 +283,7 @@ class TimingRecorder:
         self.phase("total", time.monotonic() - self.started, ok=ok, **fields)
 
 
-CLIENT_VERSION = "4.33"
+CLIENT_VERSION = "4.35"
 VERSION_URL = "https://raw.githubusercontent.com/Vxtzq/CrowdGPT/main/docs/version.txt"
 CLIENT_URL  = "https://raw.githubusercontent.com/Vxtzq/CrowdGPT/main/client.py"
 # The client is not one file any more: `crowd_sparse` is imported lazily, so an install that
@@ -604,9 +604,9 @@ def _restart_self(resume_training=False):
     python = sys.executable; script = str(Path(__file__).resolve()); args = [python, script] + sys.argv[1:]
     if os.name == "nt":
         subprocess.Popen(args, close_fds=True, creationflags=0x00000008)
-        # sys.exit in a thread (the training loop, "Update now") ends only that thread and leaves the old window open
-        if threading.current_thread() is not threading.main_thread(): os._exit(0)
-        sys.exit(0)
+        # Always terminate the old process tree immediately: sys.exit on the main thread can leave the
+        # old Qt/WebView window alive while the new process opens its own, doubling RAM on every update.
+        os._exit(0)
     else: os.execv(python, args)
 
 CHECKPOINT_DIR = Path(__file__).resolve().parent / "checkpoints"
@@ -687,7 +687,8 @@ def _save_update_mode(mode):
 
 # ---- desktop appearance (theme, custom CSS, tab icon) ----
 UI_PREFS_FILE = CHECKPOINT_DIR / "ui_prefs.json"
-UI_PREF_KEYS = frozenset({"crowdgpt-theme", "crowdgpt-user-theme", "crowdgpt-favicon"})  # client.html's localStorage keys
+UI_PREF_KEYS = frozenset({"crowdgpt-theme", "crowdgpt-user-theme", "crowdgpt-favicon",
+                          "crowdgpt-show-activity", "crowdgpt-dz-loss-mode"})  # client.html's localStorage keys
 UI_PREF_MAX_CHARS = 65536
 _UI_PREFS_LOCK = threading.Lock()  # pywebview runs every js_api call on its own thread
 
@@ -2943,21 +2944,8 @@ def _record_throughput(key, mode, tokens, seconds):
         log.warning(f"[throughput] could not save {THROUGHPUT_FILE}: {e}")
     return rate
 
-def _reported_tokens_per_sec(key=None, mode=None):
-    """This device's estimate for the precision it trains in now, or None until that precision
-    has a measured task.
-
-    When the device trains in fp32 the bf16 estimates are skipped: a card that moved to fp32
-    because bf16 is emulated there (ROCm gfx10xx, ~5x slower -- docs/ROCM-GFX10XX-PRECISION.md)
-    would otherwise be pinned to the bf16 rate measured before the switch forever (#338: a PRO
-    V620 reported 325 tok/s to the coordinator while training at 1,685), and the coordinator
-    kept sizing its pools for the emulated rate.
-
-    Otherwise the slower of the estimates, as before: the coordinator only ever uses the value
-    to LOWER a pool's step count, and a faster rate quoted for a precision this device has not
-    measured would size that task too long -- the timeout this header exists to prevent. A fast
-    card is not affected either way: its step count stays far below what even its fp32 rate
-    allows."""
+def _reported_tokens_per_sec_by_precision(key=None):
+    """Per-precision measured training throughput for this device (e.g. {'bf16': ..., 'fp32': ...})."""
     devices = _load_throughput()["devices"]
     want = key or _throughput_key()
     dev = devices.get(want)
@@ -2967,11 +2955,31 @@ def _reported_tokens_per_sec(key=None, mode=None):
             if k.startswith("DIRECTML|"):
                 dev = devices[k]
                 break
-    if not isinstance(dev, dict): return None
-    modes = dev.keys() if mode != "fp32" else ("fp32",)
-    rates = [dev[m].get("tok_s") for m in modes if isinstance(dev.get(m), dict)]
-    rates = [float(r) for r in rates if isinstance(r, (int, float)) and math.isfinite(r) and r > 0]
-    return min(rates) if rates else None
+    if not isinstance(dev, dict): return {}
+    out = {}
+    for m, entry in dev.items():
+        if not isinstance(entry, dict): continue
+        r = entry.get("tok_s")
+        if isinstance(r, (int, float)) and not isinstance(r, bool) and math.isfinite(r) and r > 0:
+            out[str(m)] = float(r)
+    return out
+
+def _reported_tokens_per_sec(key=None, mode=None):
+    """This device's legacy estimate for X-Client-Tokens-Per-Sec, or None until measured.
+
+    When the device trains in fp32 the bf16 estimates are skipped: a card that moved to fp32
+    because bf16 is emulated there (ROCm gfx10xx, ~5x slower -- docs/ROCM-GFX10XX-PRECISION.md)
+    would otherwise be pinned to the bf16 rate measured before the switch forever (#338: a PRO
+    V620 reported 325 tok/s to the coordinator while training at 1,685), and the coordinator
+    kept sizing its pools for the emulated rate.
+
+    Otherwise the slower of the estimates for legacy coordinators that only read
+    X-Client-Tokens-Per-Sec; coordinators that know a pool's precision before sizing can read
+    X-Client-Tokens-Per-Sec-Bf16 and X-Client-Tokens-Per-Sec-Fp32 instead."""
+    rates = _reported_tokens_per_sec_by_precision(key)
+    if mode == "fp32":
+        return rates.get("fp32")
+    return min(rates.values()) if rates else None
 
 def _hardware_headers(force_mode=None):
     try: bs = recommend_batch_size(MAX_SEQ_LEN, force_mode=force_mode)
@@ -3031,9 +3039,14 @@ def _hardware_headers(force_mode=None):
         "X-Client-Version":   CLIENT_VERSION,
     }
     # Measured on this device's own finished tasks; absent until the first one, so a fresh
-    # install keeps today's memory-based sizing.
-    tok_s = _reported_tokens_per_sec(_throughput_key(gpu=gpu), mode=autocast_str)
+    # install keeps today's memory-based sizing. Per-precision headers are sent alongside the
+    # legacy header so coordinators can size bf16 and fp32 pools independently.
+    by_prec = _reported_tokens_per_sec_by_precision(_throughput_key(gpu=gpu))
+    tok_s = (by_prec.get("fp32") if autocast_str == "fp32"
+             else (min(by_prec.values()) if by_prec else None))
     if tok_s: headers["X-Client-Tokens-Per-Sec"] = f"{tok_s:.0f}"
+    if "bf16" in by_prec: headers["X-Client-Tokens-Per-Sec-Bf16"] = f"{by_prec['bf16']:.0f}"
+    if "fp32" in by_prec: headers["X-Client-Tokens-Per-Sec-Fp32"] = f"{by_prec['fp32']:.0f}"
     return headers
 
 def _doctor_package_version(name):
@@ -12882,13 +12895,10 @@ def run_single_round_wrapper(srv, at, se, emit, stop_after=None):
         try: _host_avail = _available_training_ram()
         except Exception: _host_avail = None
         if _host_avail is not None and not _host_ram_fits(_host_total, allocated_now=_host_now, avail=_host_avail):
-            emit('log', f"⛔ Host RAM guard: this placement needs ~{(_host_total - _host_now) / 1024**3:.1f} GiB more RAM "
-                        f"(~{_host_total / 1024**3:.1f} GiB total) but only {_host_avail / 1024**3:.1f} GiB is available; "
-                        f"keeping {_host_ram_reserve_bytes() / 1024**3:.1f} GiB in reserve. Free RAM, use a larger --vram-gb "
-                        f"(keeps more on the accelerator), set CROWDGPT_ENGRAM=0, or override with CROWDGPT_HOST_RAM_GUARD=0.")
-            if cohort_mode:
-                raise CohortAbort("Host RAM guard: insufficient system RAM for this placement (see log).")
-            return
+            emit('log', f"⚠️ Host RAM guard: estimated need ~{(_host_total - _host_now) / 1024**3:.1f} GiB more "
+                        f"(~{_host_total / 1024**3:.1f} GiB total), available {_host_avail / 1024**3:.1f} GiB with a "
+                        f"{_host_ram_reserve_bytes() / 1024**3:.1f} GiB reserve; continuing because the model is already built.")
+            _trim_heap()
 
         iew = ie.view(model.engram.table.weight.shape) if (ENGRAM_ACTIVE and ie is not None) else None; ie = None; _trim_heap()
         mbt = bs * sl; as_ = int(cc_accum) if (cohort_mode and cc_accum) else max(1, round(131072 / mbt))
@@ -13057,8 +13067,16 @@ def run_single_round_wrapper(srv, at, se, emit, stop_after=None):
         # been competing for the device) nor for runs under THROUGHPUT_MIN_TRAIN_S.
         _tps = None if se.is_set() else _record_throughput(
             _throughput_key(), "bf16" if ua else "fp32", tt - _train_tt0, _train_s)
-        if _tps: emit('log', f"[THROUGHPUT] {(tt - _train_tt0) / _train_s:,.0f} tok/s this task ({'bf16' if ua else 'fp32'}); "
-                             f"reporting {(_reported_tokens_per_sec(mode='bf16' if ua else 'fp32') or _tps):,.0f} tok/s to the coordinator")
+        if _tps:
+            _mode = "bf16" if ua else "fp32"
+            _by_prec = _reported_tokens_per_sec_by_precision()
+            _legacy = (_by_prec.get("fp32") if _mode == "fp32"
+                       else (min(_by_prec.values()) if _by_prec else None))
+            _rep = f"{(_legacy or _tps):,.0f} tok/s"
+            _parts = [f"{p}={_by_prec[p]:,.0f}" for p in ("bf16", "fp32") if p in _by_prec]
+            if _parts: _rep += f" ({', '.join(_parts)})"
+            emit('log', f"[THROUGHPUT] {(tt - _train_tt0) / _train_s:,.0f} tok/s this task ({_mode}); "
+                        f"reporting {_rep} to the coordinator")
 
         if se.is_set():
             emit('log', "Training interrupted. Partial progress was not submitted.")
@@ -13837,6 +13855,14 @@ class Api:
         if u != GITHUB_URL and not u.startswith(GITHUB_URL + "/"): u = GITHUB_URL
         try: webbrowser.open(u)
         except Exception as e: log.warning(f"[ui] could not open browser: {e}")
+
+    def open_install_folder(self):
+        folder = str(Path(__file__).resolve().parent)
+        try:
+            if os.name == "nt": os.startfile(folder)
+            elif sys.platform == "darwin": subprocess.Popen(["open", folder])
+            else: subprocess.Popen(["xdg-open", folder])
+        except Exception as e: log.warning(f"[ui] could not open install folder: {e}")
 
     def logout(self):
         self.stop_event.set()                                      # stops training after the current step; a new login can't start until it has ended

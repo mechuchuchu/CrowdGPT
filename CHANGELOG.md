@@ -4,10 +4,25 @@ Every version of the CrowdGPT client, newest first, as shown on https://www.crow
 Notes for the next version go in changes/next/ (see changes/README.md) and are moved here when a
 release is signed. The format follows Keep a Changelog 1.1.0, with New in place of Added.
 
+## 4.35 - 2026-12-19
+
+### Changed
+- The client now reports measured bf16 and fp32 training speeds separately alongside the combined throughput figure (#354).
+
+## 4.34 - 2026-12-19
+
+Internal changes only.
+
 ## 4.33 - 2026-12-18
 
 ### New
 - On Windows, the installer adds the `crowdgpt` and `crowdgpt-uninstall` commands, so the program can be started from a new terminal, as on Linux and macOS (#340).
+
+### Changed
+- On Macs with an M-series Max or Ultra chip, training now uses attention kernels ported from Apple's MLX, about 11% faster on an M1 Max. Other Macs keep the previous kernel and can try the new one with `CROWDGPT_ATTN=mlx_metal` (#336).
+- On AMD RDNA1 and RDNA2 cards (`gfx10xx`) under ROCm, training now runs in fp32, because these cards only emulate bf16. On a PRO V620 this made training about five times faster. `CROWDGPT_AUTOCAST=bf16` keeps the previous behaviour (#338).
+- On AMD cards with the `gfx1030` chip under ROCm, such as the RX 6800, RX 6900 XT and PRO V620, attention now uses CrowdGPT's chunked kernel instead of PyTorch's slow fallback, about 15% faster on a PRO V620. Other RDNA2 cards can opt in with `CROWDGPT_ROCM_SDPA=0` (#339).
+- On Windows with DirectML, the client now reports the name of the graphics card instead of `DIRECTML`, so the network page can group AMD cards by family (#341).
 
 ### Fixed
 - When the graphics card runs out of memory and the program falls back to the processor, it first checks that the model fits in the computer's memory. A setup that would not fit is refused before training starts (#281).

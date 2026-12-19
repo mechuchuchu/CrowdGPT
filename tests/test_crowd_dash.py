@@ -866,6 +866,14 @@ class PollTests(unittest.TestCase):
         s = dash.snapshot()["streak"]
         self.assertEqual((s["cur"], s["best"]), (4, 4))
 
+    def test_pending_refreshes_from_a_short_history_request(self):
+        dash = cd.Dash(self.tmp.name, push=lambda *a: None, server_fn=lambda: self.url, user_fn=lambda: "me")
+        dash.poll()
+        loss_calls = [q for p, q in self.calls if p == "/api/loss_history"]
+        self.assertTrue(any(q.get("rounds") == "20000" for q in loss_calls))
+        self.assertTrue(any(q.get("rounds") == "6" and q.get("pools") == "600" for q in loss_calls))
+        self.assertEqual(dash.pending_body["rounds"][-1]["round"], 12)
+
     def test_poll_keeps_what_the_other_pages_show(self):
         dash = cd.Dash(self.tmp.name, push=lambda *a: None, server_fn=lambda: self.url, user_fn=lambda: "me")
         dash.poll()
@@ -931,6 +939,18 @@ class PollTests(unittest.TestCase):
         who[0] = "a"; dash.poll()
         self.assertNotIn("2026-12-01", dash.cache["perDay"])
         self.assertEqual(dash.snapshot()["total"], 7)
+
+
+class BuildRoundsHistoryTests(unittest.TestCase):
+    """All-time loss chart keeps the whole history, not just the last 60 rounds."""
+
+    def test_all_rounds_are_kept_and_sorted(self):
+        rounds = [{"round": i, "ts": 1000 + i, "loss": 9.0 - i * .05, "lossMin": 1, "lossMax": 9.2}
+                  for i in range(85)]
+        got = cd.build_rounds({"rounds": list(reversed(rounds))})
+        self.assertEqual(len(got), 85)
+        self.assertEqual(got[0]["round"], 0)
+        self.assertEqual(got[-1]["round"], 84)
 
 
 class PendingTests(unittest.TestCase):

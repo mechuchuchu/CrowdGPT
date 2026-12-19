@@ -6,10 +6,12 @@ Reuses the stubbed client import from test_coordinator_rejected: no torch, no GU
     python -m unittest discover -s tests -v
 """
 import json
+import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -62,6 +64,23 @@ class UiPrefsStorage(_PrefsCase):
     def test_not_callable_over_http(self):
         self.assertTrue(callable(client.Api.set_ui_pref))
         self.assertNotIn("set_ui_pref", cw.WEB_API_METHODS)
+
+    def test_activity_pref_replaces_current_loss_pref(self):
+        self.assertIn("crowdgpt-show-activity", client.UI_PREF_KEYS)
+        self.assertNotIn("crowdgpt-show-loss", client.UI_PREF_KEYS)
+
+    def test_open_install_folder_uses_the_client_directory(self):
+        folder = str(client.Path(client.__file__).resolve().parent)
+        # Windows opens it through os.startfile, the others start a program. Every system is tried on every runner.
+        for name, platform, want in (("nt", "win32", ("startfile", folder)), ("posix", "darwin", ("open", folder)),
+                                     ("posix", "linux", ("xdg-open", folder))):
+            with self.subTest(platform=platform):
+                calls = []
+                fake_os = types.SimpleNamespace(**{**vars(os), "name": name, "startfile": lambda p: calls.append(("startfile", p))})
+                with mock.patch.multiple(client, os=fake_os, sys=types.SimpleNamespace(**{**vars(sys), "platform": platform}),
+                                         subprocess=types.SimpleNamespace(Popen=lambda args: calls.append(tuple(args)))):
+                    self.api.open_install_folder()
+                self.assertEqual(calls, [want])
 
 
 class RenderGuiHtml(_PrefsCase):
