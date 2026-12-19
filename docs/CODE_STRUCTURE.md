@@ -15,6 +15,11 @@ the files an existing installation receives.
 | Hardware probe | [probe.py](../crowdgpt_client/hardware/probe.py) | Discover backends, GPU properties and optional optimizer support in a child process. |
 | Device selection | [devices.py](../crowdgpt_client/hardware/devices.py) | Parse GPU lists, derive per-device worker IDs and check ROCm architecture support. |
 | Task settings | [task_meta.py](../crowdgpt_client/task_meta.py) | Validate cohort learning rate and warmup, interpret cross-check fields and update the caller’s codec preferences. |
+| Shard dataset | [dataset.py](../crowdgpt_client/dataset.py) | Discover chunk names, read ranges, prefetch and sample cohort windows by step. The bundle supplies live hardware headers for a new task. |
+| Transformer | [model.py](../crowdgpt_client/model.py) | Register parameters and rotary buffers, embed tokens, run resident and streamed blocks and load flat weights. The client supplies block and Engram factories and the server parameter filter. |
+| Optimizers | [optimizers.py](../crowdgpt_client/optimizers.py) | Group parameters, offload AdamW and update sparse Engram moments. The client supplies rates, optimizer mode and the low-memory row budget. |
+| Task checkpoints | [checkpoint.py](../crowdgpt_client/checkpoint.py) | Save and restore model state, optimizer layout and training counters. The client chooses the worker directory and interval. |
+| Precision and placement | [placement.py](../crowdgpt_client/hardware/placement.py) | Resolve native and cohort precision and budget the resident layers, head and loss chunk. |
 | Training | `client.py` | `run_single_round_wrapper` coordinates task download, model setup, training, delta creation and handoff. |
 | Engram rows | [engram.py](../crowdgpt_client/codecs/engram.py) | Select rows by update mass and pack Q4 values. |
 | Sign compression | [ngd1.py](../crowdgpt_client/codecs/ngd1.py) | Encode 1,024-value blocks and build individual compressed NGD1 frames. |
@@ -39,6 +44,15 @@ the files an existing installation receives.
    length and the shared codec preferences to `parse_task_meta`. Its ten return
    fields remain in the original order. A task can request a codec even when
    cohort training is disabled. A later legacy task clears those preferences.
+
+4. The runner resolves the cohort precision before planning activation
+   memory. `SotaGPT` supplies the live dimensions, placement and factories to
+   `SotaGPTCore`. Keep module registration order stable, including the tied
+   vocabulary weights. The server does not consume local Engram or adapter
+   parameters in the flat base vector.
+5. The runner builds optimizers for the selected mode before restoring the
+   checkpoint. `UnitCheckpointStore` checks the optimizer layout before
+   applying state. Resumed cohort sampling uses the saved micro-step.
 
 ## Source and distribution
 
@@ -82,5 +96,5 @@ python -m pytest -o addopts=-s tests/test_client_contract.py tests/test_client_d
 
 ## Remaining boundaries
 
-The round runner still owns backend selection, optimizer setup and cancellation.
+The round runner still owns backend selection, optimizer policy and cancellation.
 Keep checkpoint tensors and uploaded files alive until their consumers finish.

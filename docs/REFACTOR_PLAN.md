@@ -5,12 +5,10 @@
 Read the [agent handoff](HANDOFF.md) for the tested revisions, current
 verification results and first steps for the next change.
 
-**Phase 4 complete, 2026-12-19.** Client upload ownership is documented
-in `CrowdGPT/docs/TRANSPORT.md`. The server submission path and lock order
-are in `CrowdGPT-Server/docs/CODE_STRUCTURE.md`. The server checkpoints
-are `6aabe6c` (sessions), `bd53221` (validation and commit) and `290c826`
-(limit tests). Next is **Phase 5 in CrowdGPT**. Start with deterministic
-dataset fixtures before extracting `StreamingShardDataset`.
+**Phase 5 complete, 2026-12-19.** The client checkpoint is `4279684`.
+The client plan records each extraction and the CPU and CUDA comparisons.
+Next is **Phase 6 in CrowdGPT-Server**. Start with pool matching and rescue
+decisions. Keep state mutation and aggregation in place during that step.
 
 The two Git repositories are independent. Both use the branch
 `code_seperate` (spelling intentional). The table records the original phase checkpoints.
@@ -53,8 +51,8 @@ for repo in CrowdGPT CrowdGPT-Server; do
     git -C "$repo" diff --stat
     git -C "$repo" diff --cached --stat
 done
-git -C CrowdGPT merge-base --is-ancestor c587edc HEAD
-git -C CrowdGPT-Server merge-base --is-ancestor 290c826 HEAD
+git -C CrowdGPT merge-base --is-ancestor 4279684 HEAD
+git -C CrowdGPT-Server merge-base --is-ancestor 0c88073 HEAD
 ```
 
 An ancestry check exits with zero on success. If a revision is absent or
@@ -73,7 +71,7 @@ Git objects or a source backup as well.
 | 2 | Separate device discovery, task interpretation and server settings | Committed |
 | 3 | Give server state explicit owners and preserve synchronization | Complete through 3E |
 | 4 | Separate task downloads, uploads, validation and commit | Complete through server submission validation |
-| 5 | Isolate client model, dataset, device placement and optimizers | Planned |
+| 5 | Isolate client model, dataset, device placement and optimizers | Complete through 5E |
 | 6 | Extract pool matching, lifecycle, queue draining and aggregation | Planned |
 | 7 | Reduce the training round and HTTP endpoints to orchestration | Planned |
 | 8 | Finish front ends, startup, packaging and compatibility checks | Planned |
@@ -247,22 +245,42 @@ python -m pytest -o addopts=-s tests/test_upload_slot.py tests/test_update_while
 
 ## Phase 5 — model, dataset and training components
 
-- Extract `SotaGPT` and `StreamingShardDataset` independently. Compare state
-  dict keys, parameter iteration order, shapes, dtypes, shard position and
-  deterministic samples on a tiny fixed fixture. The server consumes flat
-  parameters in a specific order.
-- Move the optimizer implementations and checkpoint logic separately.
-  Verify a resumed run matches an uninterrupted run for the same seed,
-  optimizer mode, accumulation and learning rate schedule. Keep large tensor
-  lifetimes explicit and compare peak CPU and accelerator memory.
-- Isolate device placement and precision planning. Autocast selection must
-  precede memory planning. Preserve CPU fallback, offload, multi-GPU splits
-  and the ability to change hardware at a round boundary. Test real devices
-  where available and report untested backends.
+The pre-change revision was `2f4654a`. All five modules are included by
+`tools/build_client.py` and shipped inside `client.py`. No server code,
+checkpoint schema or updater file list changed.
+
+| Step | Revision | Verified boundary |
+| --- | --- | --- |
+| 5A | `d391dc6`, `e524b4d` | Shard ranges, short final slices, prefetch, step-based cohort resume and rollover headers. The dataset and retry function kept identical syntax trees. |
+| 5B | `3f2458a` | Model registration and forward pass. Tied and untied models retain state keys, parameter order, shapes, dtypes and base-vector offsets. Device policy and block factories remain in the client. |
+| 5C | `c9df1f0` | Optimizer grouping, host master copies and compact sparse moments. Low-memory tile sizing stays in the caller. |
+| 5D | `49db586` | Checkpoint serialization and recovery. An optimizer checkpoint written by the package continues in the bundle with bitwise-equal weights. |
+| 5E | `4279684` | Native and cohort precision, fixed costs, head and layer residency. The runner supplies current model dimensions and passes the resolved activation width to planning. |
+
+The bundle check passed at `4279684`. The focused CPU run passed 205 tests
+with three skips. The full run passed 1,511 tests with 44 skips, one
+expected failure and 16 warnings.
+
+One-off comparisons against the pre-extraction client used PyTorch 2.11
+and an eight-dimensional, one-block model with seed 23. Initial states,
+outputs, gradients and states after each of two AdamW steps matched byte
+for byte on CPU and on an RTX 3060. The CUDA cases covered a resident block,
+a streamed block and host optimizer offload. Peak allocated device bytes
+matched in each case (17,076,224, 17,071,616 and 17,061,888 respectively).
+Peak process RSS across the three CUDA cases was 1,283,592 KiB before and
+1,284,284 KiB after. These small runs do not predict full-model memory use.
+
+All 600 simulated placement combinations matched across CPU, CUDA, ROCm,
+XPU and DirectML. The new precision fixture uses a 2 MiB budget between
+the FP32 and BF16 residency thresholds. Its initial 0.0015 GiB budget
+fit neither case. Only the fixture budget needed correction.
+No live training, multiple physical GPUs, other accelerators or release
+signing were exercised.
 
 ```bash
-python -m pytest -o addopts=-s tests/test_unit_checkpoint.py tests/test_checkpoint_continuation.py tests/test_checkpoint_optout.py
-python -m pytest -o addopts=-s tests/test_engram_optimizer.py tests/test_optim_offload.py tests/test_training_fixes.py tests/test_hardware_change_next_round.py
+python tools/build_client.py --check
+python -m pytest -o addopts=-s -q tests/test_{client_build,training_placement,rocm_fp32_autocast,gpu_preflight,a1_a3_client,attention_select,chunk_pacing,cohort_sampling,client_contract,client_delta_layout,shard_dataset,embed_head_dtype,ng_throughput,model_layout,checkpoint_continuation,unit_checkpoint,checkpoint_optout,engram_optimizer,optim_offload,training_fixes,hardware_change_next_round,low_vram_mode,gpu_select}.py
+python -m pytest -o addopts=-s -q tests
 ```
 
 ## Phases 6–8 — integration, runner and release
