@@ -12464,101 +12464,142 @@ def _parse_task_meta(md, emit):
     return parse_task_meta(md, emit, max_seq_len=MAX_SEQ_LEN, server_codec=_SERVER_CODEC)
 
 
-# ---- v3.1: background uploader (max 1 upload in flight; training continues meanwhile) ----
-_upload_lock = threading.Lock()
-_upload_thread = None
-# Set only while the single background uploader runs, so the upload function
-# keeps its existing call signature (and its tests stay honest).
-_upload_timing = None
-# Task id of the delta the uploader is working on. The coordinator re-serves a task to a client until that
-# client's delta has landed, so without this guard a client would retrain the very same task while uploading it.
-_inflight_task_id = None
-# Uploads are aborted only on a real hard shutdown, never by pause/Stop: a
-# paused training loop must not kill a POST that already owns a finished round.
-_UPLOAD_ABORT = threading.Event()
+# BEGIN GENERATED crowdgpt_client/transport/lifecycle.py
+class UploadSlot:
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.thread = None
+        self.task_id = None
+        self.timing = None
+        self.abort = threading.Event()
+
+    def active(self):
+        with self._lock:
+            return self.thread is not None and self.thread.is_alive()
+
+    def uploading(self, task_id):
+        with self._lock:
+            return self.task_id == task_id and self.thread is not None and self.thread.is_alive()
+
+    def wait(self, stop, emit=None, poll=0.5, hb=None):
+        announced = False
+        while self.active():
+            if stop is not None and stop.is_set():
+                return False
+            if hb is not None and hb.rejected is not None:
+                return False
+            if emit is not None and not announced:
+                emit("log", "⏳ Previous upload still in progress; this round's delta will upload right after it.")
+                emit("status", "waiting")
+                announced = True
+            time.sleep(poll)
+        return True
+
+    @staticmethod
+    def _discard(path):
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+    def submit(self, upload, path, task_id, emit, stop, hb=None, timing=None):
+        """The blocking callback consumes and removes the file after handoff."""
+        failure = None
+        while self.wait(stop, emit, hb=hb):
+            with self._lock:
+                # A competing producer may have taken the slot after wait().
+                if self.thread is not None and self.thread.is_alive():
+                    continue
+                if hb is not None and not hb.commit():
+                    break
+                self.task_id = task_id
+                try:
+                    self.thread = threading.Thread(
+                        target=self._run, args=(upload, path, emit, timing),
+                        daemon=True, name="crowdgpt-upload")
+                    self.thread.start()
+                except Exception as exc:
+                    self.thread = self.task_id = None
+                    failure = f"Upload failed to start: {exc}"
+                    break
+                return True
+
+        self._discard(path)
+        if timing is not None:
+            timing.finish(ok=False, error="upload_not_started")
+        if failure is None:
+            failure = ("Coordinator refused this client; delta discarded, no upload."
+                       if hb is not None and hb.rejected is not None
+                       else "Stopped while waiting to upload; delta discarded.")
+        emit("log", failure)
+        return False
+
+    def _run(self, upload, path, emit, timing):
+        def background_emit(event, *args, **kwargs):
+            if event not in ("overlay_show", "overlay_progress", "overlay_hide", "status"):
+                return emit(event, *args, **kwargs)
+
+        ok = False
+        self.timing = timing
+        try:
+            ok = upload(background_emit, self.abort)
+        except BaseException as exc:
+            self._discard(path)
+            try:
+                emit("log", f"Upload failed: {exc}")
+            except Exception:
+                pass
+        finally:
+            with self._lock:
+                self.timing = self.task_id = None
+            if timing is not None:
+                timing.finish(ok=ok, error=None if ok else "upload_failed")
+
+    def join(self, timeout=None):
+        """Drain the published worker even when training has stopped."""
+        with self._lock:
+            thread = self.thread
+        if thread is None:
+            return
+        end = None if timeout is None else time.monotonic() + timeout
+        while thread.is_alive():
+            remaining = 0.5 if end is None else min(0.5, end - time.monotonic())
+            if remaining <= 0:
+                return
+            thread.join(remaining)
+# END GENERATED crowdgpt_client/transport/lifecycle.py
+
+_upload_slot = UploadSlot()
+
 
 def _upload_active():
-    t = _upload_thread
-    return bool(t is not None and t.is_alive())
+    return _upload_slot.active()
+
 
 def _wait_for_upload(se, emit=None, poll=0.5, hb=None):
-    """Block until the in-flight upload (if any) finishes. Returns False if stopped (or refused, via hb) first."""
-    announced = False
-    while _upload_active():
-        # A training pause must not cancel an upload, and neither must this wait: returning
-        # False only abandons the not-yet-started delta/upload, never the running one. Only a
-        # coordinator refusal (hb) or a full Stop (se) makes that delta not worth writing.
-        if se is not None and se.is_set(): return False
-        if hb is not None and hb.rejected is not None: return False
-        if emit is not None and not announced:
-            emit('log', "⏳ Previous upload still in progress; this round's delta will upload right after it."); emit('status', 'waiting'); announced = True
-        time.sleep(poll)
-    return True
+    return _upload_slot.wait(se, emit, poll, hb)
 
-def _bg_emit(emit):
-    """The uploader must not touch the live training UI: no overlay, no status changes."""
-    def _e(ev, *a, **k):
-        if ev in ('overlay_show', 'overlay_progress', 'overlay_hide', 'status'): return
-        return emit(ev, *a, **k)
-    return _e
 
 def _submit_delta_background(srv, h, delta_path, delta_size, meta, emit, se, hb=None, timing=None):
-    global _upload_thread, _inflight_task_id
-    # Only one upload at a time: if the previous one is still running, hold this (already written) delta until it is done.
-    # The previous upload itself is never cancelled here. A refusal (hb) before the hand-over discards this delta.
-    if not _wait_for_upload(se, emit, hb=hb) or (hb is not None and not hb.commit()):
-        emit('log', "Coordinator refused this client; delta discarded, no upload." if hb is not None and hb.rejected is not None
-             else "Stopped while waiting to upload; delta discarded.")
-        try: os.unlink(delta_path)
-        except OSError: pass
-        if timing is not None: timing.finish(ok=False, error="upload_not_started")
-        return False
-    with _upload_lock:
-        _tid_up = (meta or {}).get("taskId")
-        def _run():
-            global _upload_timing, _inflight_task_id
-            ok = False
-            _upload_timing = timing
-            try:
-                ok = _upload_delta_file(srv, h, delta_path, delta_size, meta, _bg_emit(emit), _UPLOAD_ABORT)
-            except BaseException as e:
-                try: emit('log', f"Upload failed: {e}")
-                except Exception: pass
-                try: os.unlink(delta_path)
-                except OSError: pass
-            finally:
-                _upload_timing = None
-                if _inflight_task_id == _tid_up: _inflight_task_id = None
-                if timing is not None: timing.finish(ok=ok, error=None if ok else "upload_failed")
-        _inflight_task_id = _tid_up
-        _upload_thread = threading.Thread(target=_run, daemon=True, name="crowdgpt-upload")
-        _upload_thread.start()
-    return True
+    def upload(background_emit, abort):
+        return _upload_delta_file(srv, h, delta_path, delta_size, meta, background_emit, abort)
+
+    return _upload_slot.submit(upload, delta_path, (meta or {}).get("taskId"), emit, se, hb, timing)
+
 
 def _join_upload(se=None, timeout=None):
-    """Wait for the background upload at shutdown / before a restart.
+    # Quit callers pass an already-set training event. Never abort a committed POST.
+    _upload_slot.join(timeout)
 
-    ``se`` is accepted for call-site compatibility but deliberately does not
-    abort the wait: on quit it is already set, and returning early can kill a
-    half-written POST and leak the delta file. ``timeout=None`` waits as long as
-    the upload takes (callers pass a cap only when the user is quitting).
-    """
-    t = _upload_thread
-    if t is None: return
-    end = None if timeout is None else time.time() + timeout
-    while t.is_alive():
-        if end is not None and time.time() > end: return
-        t.join(0.5)
 
 def _upload_delta_file(srv, h, delta_path, delta_size, meta, emit, se):
     """Upload one finished delta file and delete it. Runs in the background uploader thread."""
-    global _upload_timing
     upload_size_mb = delta_size / (1024 * 1024)
     emit('log', f"⬆️ Uploading {upload_size_mb:.1f} MB delta to server (in background)...")
     r = None
     accepted = False
     started = time.monotonic()
-    timing = _upload_timing
+    timing = _upload_slot.timing
     try:
         r = submit_delta(srv, h, delta_path, delta_size, meta, emit, se,
                          direct_limit=MAX_DIRECT_UPLOAD_BYTES, post=requests.post,
@@ -12768,7 +12809,7 @@ def run_single_round_wrapper(srv, at, se, emit, stop_after=None):
         cc_lr, cc_lr_from_srv = _parse_target_lr(md, emit=emit)
         cc_warmup, cc_warmup_from_srv = _parse_target_warmup_steps(md, emit=emit)
         if not tid: return
-        if tid == _inflight_task_id and _upload_active():
+        if _upload_slot.uploading(tid):
             emit('log', f"⏳ Task {tid} is the one whose delta is still uploading; waiting for it to land before taking new work.")
             _wait_for_upload(se)
             return
@@ -13180,11 +13221,10 @@ def run_single_round_wrapper(srv, at, se, emit, stop_after=None):
         finally: iw = None; model = None; del si, sv, pl, _block; _clear_accel_cache(train_device)
         
         upload_size_mb = delta_size / (1024 * 1024); meta = {"taskId": tid, "loss": fl, "localSteps": micro_step, "tokensProcessed": tt, "loraRank": 0, "isDelta": True, "weightFormat": "bf16", "hasEngram": has_engram, "engramSparseCount": engram_sparse_count, "engramCodec": _engram_codec, "deltaCodec": _codec, **_base_meta, **submit_extra}
-        timing_handoff = _submit_delta_background(srv, h, delta_path, delta_size, meta, emit, se, hb=hb, timing=timing)   # discards the delta if refused
+        _submit_delta_background(srv, h, delta_path, delta_size, meta, emit, se, hb=hb, timing=timing)   # discards the delta if refused
+        timing_handoff = True  # The slot also finishes timing for a discarded delta.
         uck.clear()
         threading.Thread(target=prefetch_latest_hf_weights, args=(se, emit), daemon=True).start()
-        if not timing_handoff:
-            timing.finish(ok=False, error="upload_not_started")
     except KeyboardInterrupt:
         exc_type = KeyboardInterrupt
         if not se.is_set() and hb.should_stop():

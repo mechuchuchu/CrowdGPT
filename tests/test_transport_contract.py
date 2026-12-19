@@ -59,8 +59,7 @@ class TransportContract(unittest.TestCase):
         patches = [
             mock.patch.dict(os.environ, CROWDGPT_ORCHESTRATORS=BACKUP),
             mock.patch.multiple(client, requests=self.http, time=self.clock,
-                                _upload_thread=None, _upload_timing=None, _inflight_task_id=None,
-                                _UPLOAD_ABORT=threading.Event(), _SERVER_CODEC={}, _DOWNLOAD_LOCKS={}),
+                                _upload_slot=client.UploadSlot(), _SERVER_CODEC={}, _DOWNLOAD_LOCKS={}),
         ]
         for patch in patches:
             patch.start()
@@ -192,11 +191,11 @@ class TransportContract(unittest.TestCase):
         with mock.patch.object(client, "MAX_DIRECT_UPLOAD_BYTES", 3):
             self.assertTrue(client._submit_delta_background(PRIMARY, HEADERS, self.path, 3, META,
                                                             self.emit, stop, timing=self.timing))
-            self.addCleanup(client._upload_thread.join, 6)
+            self.addCleanup(client._upload_slot.thread.join, 6)
             self.addCleanup(release.set)
             self.assertTrue(entered.wait(3))
-        self.assertIs(client._upload_timing, self.timing)
-        self.assertEqual(client._inflight_task_id, META["taskId"])
+        self.assertIs(client._upload_slot.timing, self.timing)
+        self.assertEqual(client._upload_slot.task_id, META["taskId"])
         return release
 
     def test_reissued_task_waits_without_downloading_or_resubmitting(self):
@@ -211,7 +210,7 @@ class TransportContract(unittest.TestCase):
             self.assertTrue(self.path.exists())
             heartbeat.close.assert_not_called()
             release.set()
-            client._upload_thread.join(3)
+            client._upload_slot.thread.join(3)
             self.assertFalse(client._upload_active())
 
         self.clock.sleep = finish_previous
@@ -230,8 +229,8 @@ class TransportContract(unittest.TestCase):
         self.http.get.assert_called_once()
         self.http.post.assert_called_once()
         self.timing.finish.assert_called_once_with(ok=True, error=None)
-        self.assertIsNone(client._inflight_task_id)
-        self.assertIsNone(client._upload_timing)
+        self.assertIsNone(client._upload_slot.task_id)
+        self.assertIsNone(client._upload_slot.timing)
         self.assertFalse(self.path.exists())
 
     def test_pause_and_quit_leave_post_alive_until_second_signal_forces_exit(self):
@@ -247,7 +246,7 @@ class TransportContract(unittest.TestCase):
             system._exit.assert_not_called()
             handler(signals.SIGINT, None)
             system._exit.assert_called_once_with(130)
-        self.assertFalse(client._UPLOAD_ABORT.is_set())
+        self.assertFalse(client._upload_slot.abort.is_set())
         self.assertTrue(self.path.exists())
         self.assertTrue(client._upload_active())
         release.set()
@@ -264,7 +263,7 @@ class TransportContract(unittest.TestCase):
             if seconds == 0.5:
                 order.append("wait")
                 release.set()
-                client._upload_thread.join(3)
+                client._upload_slot.thread.join(3)
 
         def install():
             order.append(("install", self.path.exists(), self.timing.finish.call_count))

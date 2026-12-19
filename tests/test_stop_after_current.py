@@ -214,11 +214,11 @@ class WaitEscapeOnStop(unittest.TestCase):
 
     def test_wait_for_upload_abandons_on_stop_but_not_otherwise(self):
         se = threading.Event(); se.set()
-        with mock.patch.object(client, "_upload_active", return_value=True), \
+        with mock.patch.object(client._upload_slot, "active", return_value=True), \
              mock.patch.object(client.time, "sleep"):
             self.assertFalse(client._wait_for_upload(se))   # stopped: give up waiting at once
         active = iter([True, False])
-        with mock.patch.object(client, "_upload_active", side_effect=lambda: next(active)), \
+        with mock.patch.object(client._upload_slot, "active", side_effect=lambda: next(active)), \
              mock.patch.object(client.time, "sleep"):
             self.assertTrue(client._wait_for_upload(threading.Event()))
 

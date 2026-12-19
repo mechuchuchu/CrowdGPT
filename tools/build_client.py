@@ -15,6 +15,7 @@ MODULES = (
     "crowdgpt_client/transport/download.py",
     "crowdgpt_client/transport/cache.py",
     "crowdgpt_client/transport/upload.py",
+    "crowdgpt_client/transport/lifecycle.py",
     PROBE,
 )
 BODY = "# Inline in client.py below this line.\n"

@@ -316,10 +316,9 @@ class DesktopCloseDuringUpload(unittest.TestCase):
         self.uploader = FakeUploader()
         self.addCleanup(self.uploader.finish)
         self.addCleanup(_join_close_threads)
-        for name, new in (("_upload_thread", None), ("_inflight_task_id", None)):
-            p = mock.patch.object(client, name, new)
-            p.start()
-            self.addCleanup(p.stop)
+        p = mock.patch.object(client, "_upload_slot", client.UploadSlot())
+        p.start()
+        self.addCleanup(p.stop)
         p_up = mock.patch.object(client, "_upload_delta_file", side_effect=self.uploader)
         p_up.start()
         self.addCleanup(p_up.stop)
@@ -389,7 +388,7 @@ class DesktopCloseDuringUpload(unittest.TestCase):
             return real_emit(ev, data)
 
         self._start_fake_upload(task_id="finished-upload")
-        upload_thread = client._upload_thread
+        upload_thread = client._upload_slot.thread
         self.uploader.finish()
         upload_thread.join(5.0)
         self.assertTrue(self.uploader.completed.is_set())
@@ -414,10 +413,9 @@ class RoundCutoffAndDesktopCloseSeparatePaths(unittest.TestCase):
         self.uploader = FakeUploader()
         self.addCleanup(self.uploader.finish)
         self.addCleanup(_join_close_threads)
-        for name, new in (("_upload_thread", None), ("_inflight_task_id", None)):
-            p = mock.patch.object(client, name, new)
-            p.start()
-            self.addCleanup(p.stop)
+        p = mock.patch.object(client, "_upload_slot", client.UploadSlot())
+        p.start()
+        self.addCleanup(p.stop)
         p_up = mock.patch.object(client, "_upload_delta_file", side_effect=self.uploader)
         p_up.start()
         self.addCleanup(p_up.stop)

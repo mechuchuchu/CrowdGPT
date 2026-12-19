@@ -24,7 +24,7 @@ class _Case(unittest.TestCase):
         self.emit = _Events(); self.order = []
         self.release = threading.Event(); self.addCleanup(self.release.set)
         self.training = threading.Event()                      # Stop
-        for p in (mock.patch.multiple(client, _upload_thread=None, _UPDATE_APPROVED=threading.Event(), _UPDATE_PROMPTED=set(),
+        for p in (mock.patch.multiple(client, _upload_slot=client.UploadSlot(), _UPDATE_APPROVED=threading.Event(), _UPDATE_PROMPTED=set(),
                                       _update_mode=lambda: self.mode, _fetch_remote_version=lambda: self.remote,
                                       _download_new_client=lambda *_a: self.files,
                                       _apply_update=lambda _f: self.order.append("install") or True,
@@ -38,7 +38,7 @@ class _Case(unittest.TestCase):
         """An upload that is still running, until self.release is set."""
         def run():
             self.release.wait(10); self.order.append("uploaded")
-        client._upload_thread = threading.Thread(target=run, daemon=True); client._upload_thread.start()
+        client._upload_slot.thread = threading.Thread(target=run, daemon=True); client._upload_slot.thread.start()
 
     def check(self, stop=None):
         """Run the check in a thread, as the training loop does; returns that thread."""
@@ -192,7 +192,7 @@ class TheTrainingLoops(_Case):
                     else: control.toggle_stop_after_current()
                     t.join(5); self.assertFalse(t.is_alive())
                 self.assertEqual(self.order, ["uploaded", "install", ("restart", True)] if how == "update" else [])
-                self.release.set(); client._upload_thread.join(5)
+                self.release.set(); client._upload_slot.thread.join(5)
 
 
 class RestartOnWindows(unittest.TestCase):

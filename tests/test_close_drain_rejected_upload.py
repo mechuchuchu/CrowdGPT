@@ -156,9 +156,8 @@ class RejectedUploadDuringWindowClose(unittest.TestCase):
         self.paused_path, self.routes, self.posts = None, {}, []
         tmp = tempfile.TemporaryDirectory(prefix="crowdgpt-verify-422-"); self.addCleanup(tmp.cleanup)
         self.delta = Path(tmp.name) / "delta.gz"; self.delta.write_bytes(DELTA_BYTES)
-        for name in ("_upload_thread", "_upload_timing", "_inflight_task_id"):   # start idle
-            p = mock.patch.object(client, name, None); p.start(); self.addCleanup(p.stop)
-        client._UPLOAD_ABORT.clear()
+        p = mock.patch.object(client, "_upload_slot", client.UploadSlot())
+        p.start(); self.addCleanup(p.stop)
         env = mock.patch.dict(os.environ, dict(CROWDGPT_ORCHESTRATORS=STANDBY)); env.start(); self.addCleanup(env.stop)
         self.addCleanup(self.release.set)   # runs first: never leave the uploader paused after a failure
 
@@ -189,9 +188,9 @@ class RejectedUploadDuringWindowClose(unittest.TestCase):
             handler = client._close_after_upload(api, window)
             self.assertTrue(client._submit_delta_background(SERVER, {}, str(self.delta), len(DELTA_BYTES),
                                                             dict(taskId=TASK_ID), _Events(self.order),
-                                                            client._UPLOAD_ABORT, hb=None, timing=timing),
+                                                            client._upload_slot.abort, hb=None, timing=timing),
                             "_submit_delta_background did not start the upload")
-            uploader = client._upload_thread
+            uploader = client._upload_slot.thread
             self.assertIsNotNone(uploader)
             self.assertTrue(self.paused.wait(5), "the uploader never reached " + paused_path)
             self.assertEqual(self._paths(), calls_before_pause)
@@ -237,7 +236,7 @@ class RejectedUploadDuringWindowClose(unittest.TestCase):
         self.assertEqual(order.count("finish", False, "upload_failed"), 1)
         self.assertEqual(order.count_named("phase"), 1)        # only the uploader's own "upload" phase
         self.assertEqual(order.count("phase", "upload", False), 1)
-        self.assertIsNone(client._inflight_task_id); self.assertIsNone(client._upload_timing)
+        self.assertIsNone(client._upload_slot.task_id); self.assertIsNone(client._upload_slot.timing)
         # Order: paused call -> close request -> drain starts -> refusal -> round failed -> destroyed once.
         marks = (("http", paused_path), ("closing", 1), ("api.stop",), ("emit", "log", ROUND_LOST_422),
                  ("finish", False, "upload_failed"), ("destroy",))

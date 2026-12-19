@@ -605,7 +605,7 @@ class UploadHandOver(unittest.TestCase):
             self.uploaded.append(path); self.upload_entered.set(); self.upload_gate.wait(5)
         for target, name, kw in ((client, "_upload_delta_file", {"side_effect": fake_upload}),
                                  (client, "AUTH_TOKEN_FILE", {"new": self.token_file}),
-                                 (client, "_upload_thread", {"new": None}),
+                                 (client, "_upload_slot", {"new": client.UploadSlot()}),
                                  (client.time, "sleep", {"side_effect": lambda *_: _real_sleep(0.002)})):
             p = mock.patch.object(target, name, **kw); p.start(); self.addCleanup(p.stop)
         self.addCleanup(self.upload_gate.set)
@@ -629,7 +629,7 @@ class UploadHandOver(unittest.TestCase):
         prev_done = threading.Event()
         prev = threading.Thread(target=lambda: prev_done.wait(5), daemon=True); prev.start()
         self.addCleanup(lambda: (prev_done.set(), prev.join(5)))
-        client._upload_thread = prev
+        client._upload_slot.thread = prev
         waiting = threading.Event()
         def emit(ev, data=None):
             self.emit(ev, data)
@@ -641,13 +641,13 @@ class UploadHandOver(unittest.TestCase):
         t.join(5); self.assertFalse(t.is_alive())
         self._assert_discarded()
         # the previous round's upload is neither cancelled nor robbed of its file
-        self.assertTrue(prev.is_alive()); self.assertIs(client._upload_thread, prev); self.assertTrue(prev_file.exists())
+        self.assertTrue(prev.is_alive()); self.assertIs(client._upload_slot.thread, prev); self.assertTrue(prev_file.exists())
 
     def test_handed_over_file_is_left_to_the_uploader(self):
         self._submit()
         self.assertTrue(self.upload_entered.wait(5), "the uploader thread never started")
         self.assertEqual(self.uploaded, [str(self.delta)])
-        uploader = client._upload_thread
+        uploader = client._upload_slot.thread
         self.assertTrue(self.hb._reject("coordinator rejected: after hand-over"))  # still reported...
         self.assertEqual(self.hb.close(), "coordinator rejected: after hand-over")
         self.assertTrue(self.delta.exists(), "a handed-over file belongs to the uploader")  # ...but the upload is untouched
@@ -669,7 +669,7 @@ class DeltaFileOwnership(unittest.TestCase):
     def _active_upload(self):
         t = threading.Thread(target=lambda: threading.Event.wait(self.finish, 10), daemon=True); t.start()
         self.addCleanup(lambda: (self.finish.set(), t.join(5)))
-        p = mock.patch.object(client, "_upload_thread", t); p.start(); self.addCleanup(p.stop)
+        p = mock.patch.object(client._upload_slot, "thread", t); p.start(); self.addCleanup(p.stop)
         return t
 
     def test_prune_keeps_an_old_delta_while_an_upload_runs(self):
@@ -679,7 +679,7 @@ class DeltaFileOwnership(unittest.TestCase):
 
     def test_prune_still_removes_stale_deltas_when_idle(self):
         fresh = self.ckpt / "delta-fresh.gz"; fresh.write_bytes(b"new")
-        with mock.patch.object(client, "_upload_thread", None):
+        with mock.patch.object(client, "_upload_slot", client.UploadSlot()):
             client.prune_hf_cache()
         self.assertFalse(self.old_delta.exists()); self.assertTrue(fresh.exists())
 
@@ -1021,11 +1021,11 @@ class Cli(unittest.TestCase):
         self.addCleanup(lambda: (upload_gate.set(), delta.unlink(missing_ok=True)))
         with mock.patch.object(client, "fetch_task_metadata", side_effect=end_of_training), \
              mock.patch.object(client, "_upload_delta_file", side_effect=fake_upload), \
-             mock.patch.object(client, "_upload_thread", None), \
+             mock.patch.object(client, "_upload_slot", client.UploadSlot()), \
              mock.patch.object(client, "_join_upload", side_effect=join_upload):
             rc = self._run_cli({"/fl/round_status": round_status, "/fl/heartbeat": _response(200, {"status": "ok"})},
                                rounds=1, hb_cls=HB, real_submit=True)
-            uploader = client._upload_thread
+            uploader = client._upload_slot.thread
         self.assertEqual(rc, 7, "a refusal received before the last round closed must not end in success")
         self.assertEqual(uploaded, [str(delta)], "the delta was handed over before the refusal")
         self.assertEqual(file_seen_by_uploader, [True], "the handed-over file must not be deleted by the round")
@@ -1158,7 +1158,7 @@ class Cli(unittest.TestCase):
         real_join = client._join_upload
         def join_upload(*a, **k):  # the CLI must be waiting for the upload before it may finish
             joining.append(1); finish.set(); return real_join(*a, **k)
-        with mock.patch.object(client, "_upload_thread", prev), mock.patch.object(client, "_join_upload", side_effect=join_upload):
+        with mock.patch.object(client._upload_slot, "thread", prev), mock.patch.object(client, "_join_upload", side_effect=join_upload):
             rc = self._run_cli({"/fl/round_status": _resp_403("subnet temporarily blacklisted")})
         self.assertEqual(rc, 7)
         self.assertEqual(joining, [1])
