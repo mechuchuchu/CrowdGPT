@@ -3644,12 +3644,6 @@ def _plan_placement(device, backend_name, budget_gb, bs=1, sl=MAX_SEQ_LEN,
     if backend_name == "DIRECTML": head_gpu, n = False, min(n, 2)
     return head_gpu, n, lc
 
-def precompute_freqs(dim, sl, dev):
-    inv = 1.0 / (10000.0 ** (torch.arange(0, dim, 2, dtype=torch.float32) / dim))
-    f = torch.einsum("i,j->ij", torch.arange(sl, dtype=torch.float32), inv)
-    e = torch.cat((f, f), -1)
-    return e.cos()[None, None, :, :].to(dev), e.sin()[None, None, :, :].to(dev)
-
 def rotate_half(x): return torch.cat((-x[..., x.shape[-1] // 2:], x[..., :x.shape[-1] // 2]), -1)
 def _is_directml(t):
     try: return t.device.type == 'privateuseone'
@@ -9296,24 +9290,6 @@ class EngramMemory(nn.Module):
         out = cr[inv].view(idx.shape[0], idx.shape[1], DIM)
         return out.to(self.device)
 
-def _streamed_block_params(block, dev, dtype):
-    if dtype is not None:
-        return {n: (p.to(dev, dtype=dtype) if p.dim() > 1 else p.to(dev)) for n, p in block.named_parameters()}
-    return {n: p.to(dev) for n, p in block.named_parameters()}
-
-def _streamed_block(block, dev, dtype, x, cos, sin, use_chunked):
-    params = _streamed_block_params(block, dev, dtype)
-    if dtype is not None:
-        with torch.autocast(device_type=dev.type, dtype=dtype):
-            return torch.func.functional_call(block, params, (x, cos, sin, use_chunked))
-    return torch.func.functional_call(block, params, (x, cos, sin, use_chunked))
-
-def _streamed_block_cached(block, params, dev, dtype, x, cos, sin, use_chunked):
-    if dtype is not None:
-        with torch.autocast(device_type=dev.type, dtype=dtype):
-            return torch.func.functional_call(block, params, (x, cos, sin, use_chunked))
-    return torch.func.functional_call(block, params, (x, cos, sin, use_chunked))
-
 # ---------------------------------------------------------------------------
 # Default-on torch.compile of the resident transformer blocks.
 #
@@ -9456,11 +9432,210 @@ def _warm_compiled_block(model, i, bs, sl, autocast):
     torch.autograd.grad(out.float().sum(), [x] + params)
     _device_sync(dev)
 
-class SotaGPT(nn.Module):
+# BEGIN GENERATED crowdgpt_client/model.py
+def precompute_freqs(dim, sl, dev):
+    inv = 1.0 / (10000.0 ** (torch.arange(0, dim, 2, dtype=torch.float32) / dim))
+    f = torch.einsum("i,j->ij", torch.arange(sl, dtype=torch.float32), inv)
+    e = torch.cat((f, f), -1)
+    return e.cos()[None, None, :, :].to(dev), e.sin()[None, None, :, :].to(dev)
+
+
+def _streamed_block_params(block, dev, dtype):
+    if dtype is not None:
+        return {
+            n: (p.to(dev, dtype=dtype) if p.dim() > 1 else p.to(dev)) for n, p in block.named_parameters()
+        }
+    return {n: p.to(dev) for n, p in block.named_parameters()}
+
+
+def _streamed_block(block, dev, dtype, x, cos, sin, use_chunked):
+    params = _streamed_block_params(block, dev, dtype)
+    if dtype is not None:
+        with torch.autocast(device_type=dev.type, dtype=dtype):
+            return torch.func.functional_call(block, params, (x, cos, sin, use_chunked))
+    return torch.func.functional_call(block, params, (x, cos, sin, use_chunked))
+
+
+def _streamed_block_cached(block, params, dev, dtype, x, cos, sin, use_chunked):
+    if dtype is not None:
+        with torch.autocast(device_type=dev.type, dtype=dtype):
+            return torch.func.functional_call(block, params, (x, cos, sin, use_chunked))
+    return torch.func.functional_call(block, params, (x, cos, sin, use_chunked))
+
+
+class SotaGPTCore(nn.Module):
+    """Build modules in wire order. The client chooses factories and placement."""
+
+    def __init__(
+        self,
+        *,
+        vocab_size,
+        dim,
+        n_layers,
+        head_dim,
+        max_seq_len,
+        tie_weights,
+        make_block,
+        make_engram,
+        device,
+        gpu_layers=0,
+        head_on_gpu=False,
+        engram_on_gpu=False,
+    ):
+        super().__init__()
+        self.main_device = device
+        self.cpu_device = torch.device("cpu")
+        self.gpu_layer_set = set(range(gpu_layers))
+        self.head_on_gpu = head_on_gpu
+        self.engram_device = device if engram_on_gpu else self.cpu_device
+        self.wte = nn.Embedding(vocab_size, dim)
+        self.engram = make_engram(self.engram_device)
+        self.blocks = nn.ModuleList([make_block() for _ in range(n_layers)])
+        self.ln_f = nn.LayerNorm(dim)
+        self.lm_head = nn.Linear(dim, vocab_size, bias=False)
+        if tie_weights:
+            self.wte.weight = self.lm_head.weight
+        cm_main, sm_main = precompute_freqs(head_dim, max_seq_len, device)
+        self.register_buffer("freqs_cos_main", cm_main)
+        self.register_buffer("freqs_sin_main", sm_main)
+        cm_cpu, sm_cpu = precompute_freqs(head_dim, max_seq_len, self.cpu_device)
+        self.register_buffer("freqs_cos_cpu", cm_cpu)
+        self.register_buffer("freqs_sin_cpu", sm_cpu)
+        for i, block in enumerate(self.blocks):
+            block.to(device if i in self.gpu_layer_set else self.cpu_device)
+        self._place_head()
+        self.engram.table.to(self.engram_device)
+
+    def _place_head(self):
+        head_dev = self.main_device if self.head_on_gpu else self.cpu_device
+        self.wte.to(head_dev)
+        self.lm_head.to(head_dev)
+        self.ln_f.to(self.main_device)
+
+    def head_weight(self, dtype=None):
+        w = self.lm_head.weight
+        if w.device != self.main_device:
+            return w.to(self.main_device, dtype=dtype) if dtype is not None else w.to(self.main_device)
+        if dtype is not None and w.dtype != dtype:
+            return w.to(dtype)
+        return w
+
+    def embed(self, idx, head_w=None, *, engram_active=True, sparse_device=None):
+        """Token (+ engram) embedding. Split out so a paradigm can run the trunk in pieces."""
+        dev = self.main_device
+        wdev = self.wte.weight.device
+        # Only reuse the on-device head copy when it carries the weight's own dtype.
+        # In a bf16 cohort head_w is a bf16 cast of the tied weight, so embedding
+        # from it rounds the ids and sends the embedding gradient back through a
+        # bf16 cast, while a GPU-head peer embeds from the fp32 wte.weight. That
+        # made pre-degraded (CPU-head) clients look like cross-check outliers.
+        if (
+            head_w is not None
+            and not self.head_on_gpu
+            and head_w.device == dev
+            and head_w.dtype == self.wte.weight.dtype
+        ):
+            x = F.embedding(idx.to(dev), head_w)
+            if x.dtype != torch.float32:
+                x = x.float()
+        else:
+            sparse_input = (
+                sparse_device is not None
+                and dev == sparse_device
+                and wdev.type == "cpu"
+                and head_w is self.wte.weight
+            )
+            x = F.embedding(idx.to(wdev), self.wte.weight, sparse=sparse_input)
+            if x.device != dev:
+                x = x.to(dev)
+        if engram_active:
+            eng = self.engram(idx)
+            if eng.dtype != x.dtype:
+                eng = eng.to(x.dtype)
+            x = x + eng
+        return x
+
+    def run_blocks(self, x, start=0, stop=None, use_chunked=True, use_ckpt=True, stream_dtype=None):
+        """Blocks ``[start, stop)``. The SOLO/MOSAIC paradigms train a slice at a time."""
+        dev = self.main_device
+        stop = len(self.blocks) if stop is None else min(int(stop), len(self.blocks))
+        if dev.type == "cpu":
+            cos, sin = self.freqs_cos_cpu, self.freqs_sin_cpu
+        else:
+            cos, sin = self.freqs_cos_main, self.freqs_sin_main
+        for i in range(max(0, int(start)), stop):
+            block = self.blocks[i]
+            if dev.type == "cpu" or i in self.gpu_layer_set:
+                if use_ckpt:
+                    x = checkpoint(
+                        block, x, cos, sin, use_chunked, use_reentrant=False, preserve_rng_state=False
+                    )
+                else:
+                    x = block(x, cos, sin, use_chunked)
+            else:
+                if getattr(self, "cache_streamed_params", False):
+                    params = _streamed_block_params(block, dev, stream_dtype)
+                    x = checkpoint(
+                        _streamed_block_cached,
+                        block,
+                        params,
+                        dev,
+                        stream_dtype,
+                        x,
+                        cos,
+                        sin,
+                        use_chunked,
+                        use_reentrant=False,
+                        preserve_rng_state=False,
+                    )
+                else:
+                    x = checkpoint(
+                        _streamed_block,
+                        block,
+                        dev,
+                        stream_dtype,
+                        x,
+                        cos,
+                        sin,
+                        use_chunked,
+                        use_reentrant=False,
+                        preserve_rng_state=False,
+                    )
+        return x
+
+    def forward_features(self, idx, use_chunked=True, use_ckpt=True, stream_dtype=None, head_w=None):
+        x = self.embed(idx, head_w=head_w)
+        return self.ln_f(
+            self.run_blocks(x, use_chunked=use_chunked, use_ckpt=use_ckpt, stream_dtype=stream_dtype)
+        )
+
+    def forward(self, idx, use_chunked=True, use_ckpt=True):
+        return F.linear(self.forward_features(idx, use_chunked, use_ckpt), self.head_weight())
+
+    def load_flat_weights(self, fw, include):
+        ft = torch.from_numpy(fw) if not isinstance(fw, torch.Tensor) else fw
+        o = 0
+        for n, p in self.named_parameters():
+            if include(n):
+                s = 1
+                for d in p.shape:
+                    s *= int(d)
+                src = ft[o : o + s].view(p.shape)
+                if p.device.type == "privateuseone":
+                    src = src.to(device="cpu", dtype=p.dtype).contiguous()
+                    src = src.to(device=p.device)
+                elif p.device.type != "cpu":
+                    src = src.to(device=p.device, dtype=p.dtype)
+                # copy_ converts directly into an existing CPU parameter. A separate
+                # FP32 conversion of the tied vocabulary weight costs ~889 MiB here.
+                p.data.copy_(src)
+                o += s
+# END GENERATED crowdgpt_client/model.py
+
+class SotaGPT(SotaGPTCore):
     def __init__(self, bn, device, gpu_layers=None, bs=1, sl=MAX_SEQ_LEN,
                  u8_override=None, act_bytes_override=None, force_head_cpu=False, optim_offload=False):
-        super().__init__()
-        self.main_device = device; self.accel_device = device; self.cpu_device  = torch.device('cpu'); self.backend_name = bn
+        self.accel_device = device; self.backend_name = bn
         is_cpu = (device is None) or (device.type == 'cpu')
         if gpu_layers is None:
             u8 = u8_override if u8_override is not None else (
@@ -9472,7 +9647,6 @@ class SotaGPT(nn.Module):
         else:
             head_gpu = int(gpu_layers) >= N_LAYERS; self.loss_chunk_hint = LOSS_CHUNK
         self.gpu_layers = 0 if is_cpu else max(0, min(N_LAYERS, int(gpu_layers)))
-        self.gpu_layer_set = set(range(self.gpu_layers))
         self.head_on_gpu = bool(head_gpu) and not is_cpu and not bool(force_head_cpu)
         self.optim_offload = bool(optim_offload) and not is_cpu   # read by _build_optimizers
         _u8 = u8_override if u8_override is not None else (
@@ -9489,7 +9663,6 @@ class SotaGPT(nn.Module):
                 self.cache_streamed_params = False
         _eng_u8 = u8_override if u8_override is not None else _optimizer_8bit_available(bn)
         self.engram_on_gpu = _engram_gpu_enabled(bn, device, bs, sl, _eng_u8) if ENGRAM_ACTIVE else False
-        self.engram_device = device if self.engram_on_gpu else self.cpu_device
         self.use_ckpt = _initial_use_ckpt(is_cpu, self.gpu_layers, self.head_on_gpu, self.engram_on_gpu, bs, sl, _u8)
         self.use_loss_ckpt = False if not self.use_ckpt else _initial_use_loss_ckpt(is_cpu, self.gpu_layers, self.head_on_gpu, self.engram_on_gpu, bs, sl, _u8)
         if not self.use_ckpt:
@@ -9498,20 +9671,13 @@ class SotaGPT(nn.Module):
         elif not self.use_loss_ckpt:
             log.info(f"[VRAM] loss-head checkpointing off: the {memory_config['ram_gb']:.1f} GB budget leaves room "
                      f"for un-checkpointed loss head at bs {bs}, seq {sl} (blocks stay checkpointed)")
-        self.wte = nn.Embedding(VOCAB_SIZE, DIM); self.engram = EngramMemory(bn, device, table_device=self.engram_device)
-        self.blocks = nn.ModuleList([Block() for _ in range(N_LAYERS)])
-        self.ln_f = nn.LayerNorm(DIM); self.lm_head = nn.Linear(DIM, VOCAB_SIZE, bias=False)
-        if MODEL_CONFIG["weightTying"]: self.wte.weight = self.lm_head.weight
-        cm_main, sm_main = precompute_freqs(HEAD_DIM, MAX_SEQ_LEN, device)
-        self.register_buffer("freqs_cos_main", cm_main); self.register_buffer("freqs_sin_main", sm_main)
-        cm_cpu, sm_cpu = precompute_freqs(HEAD_DIM, MAX_SEQ_LEN, self.cpu_device)
-        self.register_buffer("freqs_cos_cpu", cm_cpu); self.register_buffer("freqs_sin_cpu", sm_cpu)
-        for i, block in enumerate(self.blocks): block.to(device if i in self.gpu_layer_set else self.cpu_device)
-        self._place_head(); self.engram.table.to(self.engram_device)
-
-    def _place_head(self):
-        head_dev = self.main_device if self.head_on_gpu else self.cpu_device
-        self.wte.to(head_dev); self.lm_head.to(head_dev); self.ln_f.to(self.main_device)
+        super().__init__(
+            vocab_size=VOCAB_SIZE, dim=DIM, n_layers=N_LAYERS, head_dim=HEAD_DIM,
+            max_seq_len=MAX_SEQ_LEN, tie_weights=MODEL_CONFIG["weightTying"],
+            make_block=Block, make_engram=lambda table: EngramMemory(bn, device, table_device=table),
+            device=device, gpu_layers=self.gpu_layers, head_on_gpu=self.head_on_gpu,
+            engram_on_gpu=self.engram_on_gpu,
+        )
 
     def set_gpu_layers(self, n):
         n = max(0, min(N_LAYERS, int(n)))
@@ -9538,75 +9704,14 @@ class SotaGPT(nn.Module):
         self.engram_on_gpu = False; self.engram_device = self.cpu_device; self.engram.table_device = self.cpu_device
         self._place_head(); self.engram.table.to(self.cpu_device); self.engram.device = self.cpu_device
 
-    def head_weight(self, dtype=None):
-        w = self.lm_head.weight
-        if w.device != self.main_device: return w.to(self.main_device, dtype=dtype) if dtype is not None else w.to(self.main_device)
-        if dtype is not None and w.dtype != dtype: return w.to(dtype)
-        return w
-
     def embed(self, idx, head_w=None):
-        """Token (+ engram) embedding. Split out so a paradigm can run the trunk in pieces."""
-        dev = self.main_device; wdev = self.wte.weight.device
-        # Only reuse the on-device head copy when it carries the weight's own dtype.
-        # In a bf16 cohort head_w is a bf16 cast of the tied weight, so embedding
-        # from it rounds the ids and sends the embedding gradient back through a
-        # bf16 cast, while a GPU-head peer embeds from the fp32 wte.weight. That
-        # made pre-degraded (CPU-head) clients look like cross-check outliers.
-        if (head_w is not None and not self.head_on_gpu and head_w.device == dev
-                and head_w.dtype == self.wte.weight.dtype):
-            x = F.embedding(idx.to(dev), head_w)
-            if x.dtype != torch.float32: x = x.float()
-        else:
-            sparse_input = (_MX250_ATTN_DEVICE is not None and dev == _MX250_ATTN_DEVICE
-                            and wdev.type == "cpu" and head_w is self.wte.weight)
-            x = F.embedding(idx.to(wdev), self.wte.weight, sparse=sparse_input)
-            if x.device != dev: x = x.to(dev)
-        if ENGRAM_ACTIVE:
-            eng = self.engram(idx)
-            if eng.dtype != x.dtype: eng = eng.to(x.dtype)
-            x = x + eng
-        return x
-
-    def run_blocks(self, x, start=0, stop=None, use_chunked=True, use_ckpt=True, stream_dtype=None):
-        """Blocks ``[start, stop)``. The SOLO/MOSAIC paradigms train a slice at a time."""
-        dev = self.main_device
-        stop = len(self.blocks) if stop is None else min(int(stop), len(self.blocks))
-        if dev.type == 'cpu': cos, sin = self.freqs_cos_cpu, self.freqs_sin_cpu
-        else: cos, sin = self.freqs_cos_main, self.freqs_sin_main
-        for i in range(max(0, int(start)), stop):
-            block = self.blocks[i]
-            if dev.type == 'cpu' or i in self.gpu_layer_set:
-                if use_ckpt: x = checkpoint(block, x, cos, sin, use_chunked, use_reentrant=False, preserve_rng_state=False)
-                else: x = block(x, cos, sin, use_chunked)
-            else:
-                if getattr(self, 'cache_streamed_params', False):
-                    params = _streamed_block_params(block, dev, stream_dtype)
-                    x = checkpoint(_streamed_block_cached, block, params, dev, stream_dtype, x, cos, sin, use_chunked, use_reentrant=False, preserve_rng_state=False)
-                else:
-                    x = checkpoint(_streamed_block, block, dev, stream_dtype, x, cos, sin, use_chunked, use_reentrant=False, preserve_rng_state=False)
-        return x
-
-    def forward_features(self, idx, use_chunked=True, use_ckpt=True, stream_dtype=None, head_w=None):
-        x = self.embed(idx, head_w=head_w)
-        return self.ln_f(self.run_blocks(x, use_chunked=use_chunked, use_ckpt=use_ckpt, stream_dtype=stream_dtype))
-
-    def forward(self, idx, use_chunked=True, use_ckpt=True): return F.linear(self.forward_features(idx, use_chunked, use_ckpt), self.head_weight())
+        return SotaGPTCore.embed(self, idx, head_w, engram_active=ENGRAM_ACTIVE,
+                                 sparse_device=_MX250_ATTN_DEVICE)
 
     def load_base_weights(self, fw):
-        ft = torch.from_numpy(fw) if not isinstance(fw, torch.Tensor) else fw; o = 0
         lora = _lora_layers(self)
-        for n, p in self.named_parameters():
-            if _is_server_param(n, lora):
-                s = 1
-                for d in p.shape: s *= int(d)
-                src = ft[o:o + s].view(p.shape)
-                if p.device.type == 'privateuseone':
-                    src = src.to(device='cpu', dtype=p.dtype).contiguous(); src = src.to(device=p.device)
-                elif p.device.type != 'cpu':
-                    src = src.to(device=p.device, dtype=p.dtype)
-                # copy_ converts directly into an existing CPU parameter. A separate
-                # FP32 conversion of the tied vocabulary weight costs ~889 MiB here.
-                p.data.copy_(src); o += s
+        SotaGPTCore.load_flat_weights(self, fw, lambda name: _is_server_param(name, lora))
+
 
 # BEGIN GENERATED crowdgpt_client/dataset.py
 def _fetch_with_retry(url, headers=None, timeout=60, retries=5):
