@@ -5,11 +5,12 @@
 Read the [agent handoff](HANDOFF.md) for the tested revisions, current
 verification results and first steps for the next change.
 
-**Client Phase 4B complete, 2026-12-19.** Client commit `b67b42c` moved the
-background worker into `crowdgpt_client/transport/lifecycle.py`. See
-`CrowdGPT/docs/TRANSPORT.md` for handoff and shutdown behavior.
-Next is **Phase 4 in CrowdGPT-Server**. Characterize submission sessions
-and validation before separating payload parsing from durable commit.
+**Phase 4 complete, 2026-12-19.** Client upload ownership is documented
+in `CrowdGPT/docs/TRANSPORT.md`. The server submission path and lock order
+are in `CrowdGPT-Server/docs/CODE_STRUCTURE.md`. The server checkpoints
+are `6aabe6c` (sessions), `bd53221` (validation and commit) and `290c826`
+(limit tests). Next is **Phase 5 in CrowdGPT**. Start with deterministic
+dataset fixtures before extracting `StreamingShardDataset`.
 
 The two Git repositories are independent. Both use the branch
 `code_seperate` (spelling intentional). The table records the original phase checkpoints.
@@ -52,8 +53,8 @@ for repo in CrowdGPT CrowdGPT-Server; do
     git -C "$repo" diff --stat
     git -C "$repo" diff --cached --stat
 done
-git -C CrowdGPT merge-base --is-ancestor 7bdc3b3 HEAD
-git -C CrowdGPT-Server merge-base --is-ancestor cf4256e HEAD
+git -C CrowdGPT merge-base --is-ancestor c587edc HEAD
+git -C CrowdGPT-Server merge-base --is-ancestor 290c826 HEAD
 ```
 
 An ancestry check exits with zero on success. If a revision is absent or
@@ -71,7 +72,7 @@ Git objects or a source backup as well.
 | 1 | Separate Q4, NGD1 and dense conversions. Preserve legacy delivery. | Committed |
 | 2 | Separate device discovery, task interpretation and server settings | Committed |
 | 3 | Give server state explicit owners and preserve synchronization | Complete through 3E |
-| 4 | Separate task downloads, uploads, validation and commit | Client 4B complete, server validation open |
+| 4 | Separate task downloads, uploads, validation and commit | Complete through server submission validation |
 | 5 | Isolate client model, dataset, device placement and optimizers | Planned |
 | 6 | Extract pool matching, lifecycle, queue draining and aggregation | Planned |
 | 7 | Reduce the training round and HTTP endpoints to orchestration | Planned |

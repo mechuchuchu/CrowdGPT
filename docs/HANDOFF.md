@@ -1,8 +1,7 @@
 # Refactoring handoff · 2026-12-19
 
-**Resume in CrowdGPT-Server at Phase 4.** Client Phase 4B is complete.
-The next step is to characterize the direct and chunked submission paths
-before separating validation from the final commit.
+**Resume in CrowdGPT at Phase 5.** Server Phase 4 is complete.
+Start with dataset fixtures. Keep the model and optimizer changes separate.
 
 ## Check the workspace first
 
@@ -23,8 +22,8 @@ for repo in CrowdGPT CrowdGPT-Server; do
     git -C "$repo" status --short --branch
     git -C "$repo" log -6 --oneline --decorate
 done
-git -C CrowdGPT merge-base --is-ancestor 7bdc3b3 HEAD
-git -C CrowdGPT-Server merge-base --is-ancestor cf4256e HEAD
+git -C CrowdGPT merge-base --is-ancestor c587edc HEAD
+git -C CrowdGPT-Server merge-base --is-ancestor 290c826 HEAD
 ```
 
 If either ancestry check fails, inspect the branches and available commits
@@ -42,6 +41,7 @@ and `CrowdGPT-Server/docs/REFACTOR_PLAN.md` contain the phase history.
 | Client 4B.3 | `9887156` | [upload.py](../crowdgpt_client/transport/upload.py) sends direct and chunked deltas, finalizes and polls. Once a direct upload switches to chunks, a polling timeout cannot restart the direct POST. |
 | Client 4B.4 | `b67b42c` | [UploadSlot](../crowdgpt_client/transport/lifecycle.py) serializes handoffs and owns worker startup, timing and shutdown. |
 | Manual update | `7bdc3b3` | A busy client defers installation after the 600-second wait. See [shutdown limits](TRANSPORT.md#pause-shutdown-and-update). |
+| Server 4 | `6aabe6c`, `bd53221`, `290c826` | Session operations, bounded header reads, staged files and final state checks. See the server submission path in `docs/CODE_STRUCTURE.md` and the Phase 4 recovery notes in the server plan. |
 
 Existing updaters need the embedded code. Edit modules under
 `crowdgpt_client/`, register new ones in [the builder](../tools/build_client.py),
@@ -50,16 +50,15 @@ and commit both source and bundle. Leave the separate Metal block alone.
 
 ## First change to make
 
-1. Read the server plan under Phase 4 and review `coordinator/state/uploads.py`.
-   It already owns finalizer claims, completion records and cleanup.
-2. Trace `submit_delta`, `_init_upload`, `submit_chunk`, `_start_async_finalize`
-   and `_finalize_upload` through `process_decompressed_payload` in `server.py`.
-   Record file ownership, slot deadlines, HTTP responses and the durable
-   write order. Preserve the 3.3 direct admission check before body reads.
-3. Start with the server tests below. Check coverage for malformed payloads,
-   missing chunks, duplicate finalization, disk failures and task expiry or
-   pool changes between validation and commit. Add missing regression tests
-   before moving the parsing boundary.
+1. Read Phase 5 in [the client plan](REFACTOR_PLAN.md). Trace
+   `StreamingShardDataset` in `client.py`, including discovery, range
+   requests, slot offsets, cohort sampling, resume and prefetch.
+2. Run the dataset tests below. Use fixed local uint32 token data and
+   scripted responses to compare offsets, sample order and next-slice
+   behavior before and after extraction. Keep the embedded updater working.
+3. Extract `SotaGPT` independently. Compare parameter order, state dict
+   keys, shapes and dtypes against a tiny fixed model before touching
+   optimizer state. The server relies on flat parameter order.
 
 ## Verification
 
@@ -73,6 +72,7 @@ Run in the disposable client copy with Bash.
 
 ```bash
 python tools/build_client.py --check
+python -m pytest -o addopts=-s -q tests/test_{chunk_pacing,client_contract,cohort_sampling,client_delta_layout}.py
 python -m pytest -o addopts=-s -q tests/test_{upload_slot,client_build,transport_upload,transport_contract,coordinator_rejected,upload_lifecycle,upload_slow_link,close_drain_rejected_upload,update_after_upload,stop_after_current,update_while_idle}.py
 python -m pytest -o addopts=-s -q tests
 ```
@@ -80,9 +80,13 @@ python -m pytest -o addopts=-s -q tests
 Run in the disposable server copy with the same environment.
 
 ```bash
-python -m pytest -q tests/test_{direct_submit_admission,upload_state,upload_to_aggregation}.py
+python -m pytest -q tests/test_{direct_submit_admission,upload_state,upload_to_aggregation,engram_q4_and_guardrails,trust_limits}.py
+python -m pytest -q tests
 ```
 
+- Server `290c826` passed 69 focused tests and 686 full CPU tests
+  (one skipped, seven warnings). The client bundle check and 24 dataset
+  and layout baseline tests passed at `c587edc`. No client code changed.
 - Client `7bdc3b3` passed the bundle check, 176 focused tests and 1,504 full CPU tests
   (44 skipped, one expected failure, 16 warnings). The server submission
   subset passed all 38 tests at `cf4256e` with four warnings.
