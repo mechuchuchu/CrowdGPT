@@ -94,7 +94,7 @@ q.onkeydown = e => { if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preve
 dlg.onclick = e => { if (e.target === dlg) dlg.close() }
 addEventListener('keydown', e => { if ((e.key === '/' && !/INPUT|TEXTAREA|SELECT/.test(document.activeElement?.tagName)) || (e.key === 'k' && (e.ctrlKey || e.metaKey))) { e.preventDefault(); openSearch() } })
 
-// ---- numbers: a dash until the server answers. If it doesn't, the saved copy, which says so
+// ---- numbers: a dash until the server answers. No old snapshot is shown.
 const API = 'https://server.crowdgpt.net', views = []
 window.kit = { API, $, $$, el, svg, num, short, store, showTip, hideTip, tr, LANG, EN }   // for console.js
 let D = null
@@ -106,8 +106,8 @@ const refresh = async () => {
     if (!loss.pools?.length || !stats.matchmaking) throw Error('the answer has no tasks in it')
     D = { at: Date.now() / 1000, stats, pools: loss.pools, rounds: loss.rounds, geo, ever: Object.keys(ever.by_alpha2), log: log.events, live: true }; draw()
   } catch (e) {
-    console.info('Showing the saved numbers:', e.message); if (D) return
-    try { await script('static/data/snapshot.js'); D = { ...window.SNAPSHOT, live: false }; draw() } catch {}
+    console.info('Live numbers unavailable:', e.message); if (D) return
+    for (const when of $$('[data-n="when"]')) when.textContent = tr('The server can’t be reached right now. Try again in a moment.')
   }
 }
 
@@ -138,7 +138,7 @@ const startOf = r => Math.max(r[0].loss || 0, r[0].lossMax || 0)
 views.push(d => {
   const put = (k, v) => { for (const e of $$(`[data-n="${k}"]`)) e.textContent = v }, r = d.rounds, done = r.at(-1), mm = d.stats.matchmaking
   put('computers', num(d.stats.activeGpus)); put('countries', num(placed(d).length)); put('tokens', short(d.stats.totalTokens)); put('tokens-short', Number(d.stats.totalTokens).toLocaleString(LANG, { notation: 'compact', maximumFractionDigits: 1 }).replace('mM', 'mil M')); put('step', num(d.stats.globalStep)); put('working', num(mm.trainingPools)); put('waiting', num(mm.formingPools)); put('loss', num(done.loss, 2, 2)); put('loss-first', num(startOf(r), 2, 2)); put('choices', num(perplexity(done.loss))); put('choices-first', num(perplexity(startOf(r))))
-  put('day', num(d.pools.filter(p => d.at - p.ts < 86400).length)); put('when', d.live ? tr('Live from our server, {t}', { t: clock(d.at) }) : tr('Saved copy of the server’s numbers, {t}', { t: clock(d.at) }))
+  put('day', num(d.pools.filter(p => d.at - p.ts < 86400).length)); put('when', d.live ? tr('Live from our server, {t}', { t: clock(d.at) }) : tr('The server can’t be reached right now. Try again in a moment.'))
   // speed across the network: the tokens of the pools merged in the last hour, over that time, to 3 figures, in K or M
   const hr = d.pools.filter(p => d.at - p.ts <= 3600), tps = hr.length > 1 ? Math.round(hr.reduce((a, p) => a + (p.tokens || 0), 0) / Math.max(60, d.at - hr[0].ts)) : 0
   const sig3 = n => { const p = 10 ** Math.max(0, Math.floor(Math.log10(n)) - 2); return Math.round(n / p) * p }
@@ -167,8 +167,8 @@ const G = $('#guess'); if (G && window.GUESS) {
 const bill = $('.bill'); if (bill) { const f = () => { const [w, h, p] = $$('input', bill).map(i => Math.max(0, parseFloat(i.value.replace(',', '.')) || 0)), day = w * Math.min(h, 24) / 1000 * p; $('#cost').textContent = tr('{day} a day, about {month} a month', { day: num(day, 2, 2), month: num(day * 30, day * 30 < 10 ? 2 : 0) }) }; bill.oninput = f; f() }
 
 // ---- network page
-const NAMES = { pascal: tr('NVIDIA GTX 10 series'), turing: tr('NVIDIA RTX 20 and GTX 16 series'), ampere: tr('NVIDIA RTX 30 series'), ada: tr('NVIDIA RTX 40 series'), blackwell_rtx: tr('NVIDIA RTX 50 series'), blackwell_dc: tr('NVIDIA data centre cards'), rocm: tr('AMD cards') }
-const nameOf = k => { const [b, , a] = k.split('-'); return b === 'CPU' ? tr('Processor only') : b === 'MPS' ? tr('Apple computers') : b === 'XPU' ? tr('Intel Arc cards') : b === 'DIRECTML' ? tr('AMD cards on Windows') : b === 'ROCM' ? NAMES.rocm : NAMES[a] || tr('Other NVIDIA cards') }
+const NAMES = { pascal: tr('NVIDIA GTX 10 series'), turing: tr('NVIDIA RTX 20 and GTX 16 series'), ampere: tr('NVIDIA RTX 30 series'), ada: tr('NVIDIA RTX 40 series'), blackwell_rtx: tr('NVIDIA RTX 50 series'), blackwell_dc: tr('NVIDIA data centre cards'), rocm: tr('AMD cards'), rdna4: tr('AMD Radeon RX 9000 series'), rdna3: tr('AMD Radeon RX 7000 series'), rdna2: tr('AMD Radeon RX 6000 series'), rdna1: tr('AMD Radeon RX 5000 series'), polaris: tr('AMD Radeon RX 400 and 500 series'), cdna3: tr('AMD Instinct MI300 series'), cdna2: tr('AMD Instinct MI200 series'), cdna1: tr('AMD Instinct MI100 series'), vega: tr('AMD Vega cards'), amd_igpu: tr('AMD integrated graphics') }
+const nameOf = k => { const [b, , a] = k.split('-'); return b === 'CPU' ? tr('Processor only') : b === 'MPS' ? tr('Apple computers') : b === 'XPU' ? tr('Intel Arc cards') : (b === 'ROCM' || b === 'DIRECTML') ? NAMES[a] || (b === 'DIRECTML' ? tr('AMD cards on Windows') : NAMES.rocm) : NAMES[a] || tr('Other NVIDIA cards') }
 const bars = (box, rows) => { const top = Math.max(...rows.map(r => r[1])); box.replaceChildren(...rows.map(([n, v]) => { const i = el('i'); i.style.setProperty('--p', v / top * 82 + '%'); return el('li', {}, el('span', { textContent: n }), el('div', {}, i, String(v))) })) }
 const hw = $('#hardware'); if (hw) views.push(d => { const m = new Map(); for (const [k, v] of Object.entries(d.stats.matchmaking.poolBreakdown || {})) if (v.clients) m.set(nameOf(k), (m.get(nameOf(k)) || 0) + v.clients); bars(hw, [...m].sort((a, b) => b[1] - a[1])) })
 const lands = $('#countries'); if (lands) views.push(d => { const names = new Intl.DisplayNames([LANG], { type: 'region' }), all = placed(d).sort((a, b) => b[1] - a[1]), rest = all.slice(9).reduce((s, x) => s + x[1], 0); bars(lands, [...all.slice(0, 9).map(([k, v]) => [names.of(k), v]), ...(rest ? [[tr('Other countries'), rest]] : [])]) })

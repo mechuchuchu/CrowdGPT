@@ -41,7 +41,9 @@ Existing updaters replace `client.py`, `client.html` and `crowd_sparse.py`.
 They cannot be relied on to install a new package before starting the updated
 client. The development package therefore contains importable modules.
 The build copies their function bodies and constants into marked regions of
-`client.py`. The rest of that file is still maintained by hand.
+`client.py`. The MLX Metal shader block has a separate generator,
+`tools/gen_mlx_metal.py`, which reads an MLX checkout. The client build
+leaves that block intact. The remaining code is maintained by hand.
 
 1. Edit the module under `crowdgpt_client/`. Keep standalone imports
    above the inline marker. The bundle uses the imports already in `client.py`.

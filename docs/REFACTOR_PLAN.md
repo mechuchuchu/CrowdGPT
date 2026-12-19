@@ -8,8 +8,7 @@ before moving any locks or changing who owns the queue. No Phase 3 production
 code has been written at this checkpoint.
 
 The two Git repositories are independent. Both use the branch
-`code_seperate` (spelling intentional). These are local commit IDs recorded
-at handoff. A remote copy of the branch has not been verified.
+`code_seperate` (spelling intentional). The table records the original phase checkpoints.
 
 | Milestone | CrowdGPT | CrowdGPT-Server |
 | --- | --- | --- |
@@ -22,6 +21,21 @@ Use [Code structure](CODE_STRUCTURE.md) for current ownership. The companion
 repository has its own `docs/REFACTOR_PLAN.md` with the other half of this
 plan. Future module paths below are proposals. Locate functions by symbol
 because the line numbers will change.
+
+### Main sync after Phase 2 (2026-12-19)
+
+Merged client `dfea3e2` and server `987f508` into the respective
+`code_seperate` branches. The pre-merge checkpoints are `b65d209` and
+`d5be5f6`. Phase 3A is still next. No queue or lock ownership changed.
+
+The v4.33 MLX Metal block matches main. It is generated separately
+from the Phase 2 modules. The signed v4.33 manifest covers main's
+`client.py`. The refactored bundle has a different hash, so
+`python tools/sign_release.py verify` fails as expected. Sign the final
+bundle before release. Windows, ROCm and Apple GPU runtime checks remain open.
+
+The clean Python 3.12 CPU snapshot passed the build check and the full
+suite below with 1,454 passes, 44 skips and one expected failure.
 
 ### Recover the working context
 
