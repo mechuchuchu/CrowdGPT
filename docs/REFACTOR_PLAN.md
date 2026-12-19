@@ -2,8 +2,8 @@
 
 ## Resume here
 
-**Checkpoint after Phase 3C, 2026-12-19.** Next is **Phase 3D in
-CrowdGPT-Server**. Trace weight publication and snapshot lifetimes.
+**Checkpoint after Phase 3D, 2026-12-19.** Next is **Phase 3E in
+CrowdGPT-Server**. Trace upload sessions, finalization and cleanup.
 Keep the client unchanged as the compatibility reference during server
 state extraction.
 
@@ -66,7 +66,7 @@ Git objects or a source backup as well.
 | 0 | Establish baseline tests and wire comparisons | Initial checks done. Expand fixtures with each extraction. |
 | 1 | Separate Q4, NGD1 and dense conversions. Preserve legacy delivery. | Committed |
 | 2 | Separate device discovery, task interpretation and server settings | Committed |
-| 3 | Give server state explicit owners and preserve synchronization | 3C complete, 3D next |
+| 3 | Give server state explicit owners and preserve synchronization | 3D complete, 3E next |
 | 4 | Separate task downloads, uploads, validation and commit | Planned |
 | 5 | Isolate client model, dataset, device placement and optimizers | Planned |
 | 6 | Extract pool matching, lifecycle, queue draining and aggregation | Planned |
