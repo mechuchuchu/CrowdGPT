@@ -6,20 +6,16 @@ extracted. Server Phase 4 submission validation is still open.
 
 ## Check the workspace first
 
-The repositories are siblings under `/workspace`. Each has its own Git
-history on `code_seperate` (spelling intentional). Both working trees were
-clean before this documentation update. These are the revisions immediately
-before the handoff, so newer documentation commits are expected.
+Both repositories use `code_seperate` (spelling intentional). The latest
+local merges preserve the Phase 4B step 3 checkpoint.
 
-| Repository | Last code change | Last checkpoint | Previous checkpoint |
+| Repository | Merge | Main | Release |
 | --- | --- | --- | --- |
-| CrowdGPT | `9887156` | `9887156` | `3a5092e` |
-| CrowdGPT-Server | `4881ea6` | `16a1791` (plan only) | `39cb570` (plan only) |
+| CrowdGPT | `1b81163` | `a69b7cb` | 4.35 |
+| CrowdGPT-Server | `cf4256e` | `b9e8e54` | 3.3 |
 
-At inspection, each local branch was one commit ahead of its local
-`origin/code_seperate` reference. These references were not refreshed.
-Check local history before switching workspaces. The last main merges were
-`8f7bce8` (client main `dfea3e2`) and `16c6eed` (server main `987f508`).
+The server's new per-sender direct upload limit lives in
+`coordinator/config.py`. The client already switches to chunks on HTTP 429.
 
 ```bash
 cd /workspace
@@ -27,8 +23,8 @@ for repo in CrowdGPT CrowdGPT-Server; do
     git -C "$repo" status --short --branch
     git -C "$repo" log -6 --oneline --decorate
 done
-git -C CrowdGPT merge-base --is-ancestor 9887156 HEAD
-git -C CrowdGPT-Server merge-base --is-ancestor 16a1791 HEAD
+git -C CrowdGPT merge-base --is-ancestor 1b81163 HEAD
+git -C CrowdGPT-Server merge-base --is-ancestor cf4256e HEAD
 ```
 
 If either ancestry check fails, inspect the branches and available commits
@@ -45,7 +41,7 @@ and `CrowdGPT-Server/docs/REFACTOR_PLAN.md` contain the phase history.
 | Client 4B.2 | `3a5092e` | [download.py](../crowdgpt_client/transport/download.py) and [cache.py](../crowdgpt_client/transport/cache.py) handle weight streams, resume, cache and prefetch. Cleanup skips partials held by another thread or process. |
 | Client 4B.3 | `9887156` | [upload.py](../crowdgpt_client/transport/upload.py) sends direct and chunked deltas, finalizes and polls. Once a direct upload switches to chunks, a polling timeout cannot restart the direct POST. |
 
-At this checkpoint `server.py` has 10,391 lines. The client bundle has
+Before the main sync `server.py` has 10,391 lines. The client bundle has
 15,381 lines, including 9,642 outside generated regions (down from 10,110
 at 4A). Existing updaters need the embedded code. Edit modules under
 `crowdgpt_client/`, register new ones in [the builder](../tools/build_client.py),
@@ -88,12 +84,10 @@ python -m pytest -o addopts=-s -q tests/test_{client_build,transport_upload,tran
 python -m pytest -o addopts=-s -q tests
 ```
 
-- Client 4B.3 passed the build check, 140 focused tests and 1,480 full CPU
-  tests with 44 skipped, one expected failure and two PyTorch warnings.
-  The focused tests are included in the full total.
-- Server 3E passed 644 CPU tests with one skip for the optional `pack_flat`
-  helper. Only server documentation changed during client 4A and 4B so far.
+- After the main sync the bundle check passed. The full CPU suites passed
+  with 1,500 client tests (44 skipped, one expected failure, 16 warnings)
+  and 677 server tests (one skipped, seven warnings).
 - Live training, platform-specific GPU and Windows behavior, release signing
-  and rollout remain unverified. The signed v4.33 manifest covers main's
+  and rollout remain unverified. The signed v4.35 manifest covers main's
   bundle. Signature verification of the refactored bundle is expected to
   fail until a release is signed. Keep release artifacts intact during extraction.
